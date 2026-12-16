@@ -265,3 +265,74 @@ fn probe_local_os_succeeds_on_host_without_panicking() {
     assert!(!probed.os_release.id.is_empty());
     assert_eq!(probed.distro_family, probed.os_release.distro_family);
 }
+
+#[test]
+fn dnf_probe_command_spec_includes_trailing_newline_in_queryformat() {
+    let (native_cmd, aur_cmd) = package_probe_commands(DistroFamily::FedoraDnf);
+    let spec = native_cmd.expect("FedoraDnf should have a native probe command");
+    assert!(aur_cmd.is_none());
+    assert_eq!(spec.program, "dnf");
+    assert_eq!(
+        spec.args,
+        &["repoquery", "--userinstalled", "--qf", "%{name}\n"]
+    );
+    assert!(!spec.allow_empty_exit_one);
+}
+
+#[test]
+fn pacman_command_interpreter_handles_empty_exit_one_vs_real_errors() {
+    let (native_cmd, aur_cmd) = package_probe_commands(DistroFamily::ArchPacman);
+    let native_spec = native_cmd.expect("ArchPacman should have a native probe command");
+    let aur_spec = aur_cmd.expect("ArchPacman should have an AUR probe command");
+    assert!(native_spec.allow_empty_exit_one);
+    assert!(aur_spec.allow_empty_exit_one);
+
+    // Clean exit 1 with empty stdout and empty stderr -> empty list (no AUR/foreign packages).
+    let empty_ok = interpret_command_lines(
+        "pacman -Qqem",
+        Some(1),
+        b"",
+        b"",
+        aur_spec.allow_empty_exit_one,
+    )
+    .expect("exit 1 with empty stdout/stderr should yield empty package list");
+    assert!(empty_ok.is_empty());
+
+    // Exit 1 with stderr error message -> CommandFailed.
+    let err_stderr = interpret_command_lines(
+        "pacman -Qqem",
+        Some(1),
+        b"",
+        b"error: failed to initialize alpm library\n",
+        aur_spec.allow_empty_exit_one,
+    )
+    .expect_err("exit 1 with non-empty stderr must fail");
+    assert!(matches!(err_stderr, OsError::CommandFailed { .. }));
+
+    // Exit 1 with non-empty stdout -> CommandFailed.
+    let err_stdout = interpret_command_lines(
+        "pacman -Qqem",
+        Some(1),
+        b"partial-pkg\n",
+        b"",
+        aur_spec.allow_empty_exit_one,
+    )
+    .expect_err("exit 1 with non-empty stdout must fail");
+    assert!(matches!(err_stdout, OsError::CommandFailed { .. }));
+
+    // Exit 2 (even with empty stderr) -> CommandFailed.
+    let err_exit2 = interpret_command_lines(
+        "pacman -Qqem",
+        Some(2),
+        b"",
+        b"",
+        aur_spec.allow_empty_exit_one,
+    )
+    .expect_err("exit 2 must fail");
+    assert!(matches!(err_exit2, OsError::CommandFailed { .. }));
+
+    // Non-pacman commands (allow_empty_exit_one = false) must fail on exit 1 even when empty.
+    let apt_err = interpret_command_lines("apt-mark showmanual", Some(1), b"", b"", false)
+        .expect_err("apt-mark exit 1 must fail");
+    assert!(matches!(apt_err, OsError::CommandFailed { .. }));
+}

@@ -812,6 +812,85 @@ pub fn diff_packages(
     }
 }
 
+/// Command specification used to probe installed manual packages for a distro family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageCommandSpec {
+    pub program: &'static str,
+    pub args: &'static [&'static str],
+    pub allow_empty_exit_one: bool,
+}
+
+/// Returns `(official_packages_cmd, aur_packages_cmd)` used by [`probe_local_os`].
+pub fn package_probe_commands(
+    family: DistroFamily,
+) -> (Option<PackageCommandSpec>, Option<PackageCommandSpec>) {
+    match family {
+        DistroFamily::DebianApt => (
+            Some(PackageCommandSpec {
+                program: "apt-mark",
+                args: &["showmanual"],
+                allow_empty_exit_one: false,
+            }),
+            None,
+        ),
+        DistroFamily::FedoraDnf => (
+            Some(PackageCommandSpec {
+                program: "dnf",
+                args: &["repoquery", "--userinstalled", "--qf", "%{name}\n"],
+                allow_empty_exit_one: false,
+            }),
+            None,
+        ),
+        DistroFamily::ArchPacman => (
+            Some(PackageCommandSpec {
+                program: "pacman",
+                args: &["-Qqen"],
+                allow_empty_exit_one: true,
+            }),
+            Some(PackageCommandSpec {
+                program: "pacman",
+                args: &["-Qqem"],
+                allow_empty_exit_one: true,
+            }),
+        ),
+        DistroFamily::Generic => (None, None),
+    }
+}
+
+/// Interprets raw command exit status and `stdout`/`stderr` bytes into output lines.
+pub fn interpret_command_lines(
+    command: &str,
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+    allow_empty_exit_one: bool,
+) -> Result<Vec<String>, OsError> {
+    if exit_code == Some(0) {
+        return Ok(String::from_utf8_lossy(stdout)
+            .lines()
+            .map(ToString::to_string)
+            .collect());
+    }
+
+    if allow_empty_exit_one && exit_code == Some(1) && stdout.is_empty() && stderr.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let stderr_msg = String::from_utf8_lossy(stderr).trim().to_string();
+    let reason = if !stderr_msg.is_empty() {
+        stderr_msg
+    } else if let Some(code) = exit_code {
+        format!("exited with status {code}")
+    } else {
+        "terminated by signal".to_string()
+    };
+
+    Err(OsError::CommandFailed {
+        command: command.to_string(),
+        reason,
+    })
+}
+
 /// Probes the local host OS release, manual packages, AUR helpers, and third-party apt repos.
 pub fn probe_local_os() -> Result<OsProbeResult, OsError> {
     let os_release_raw = fs::read_to_string("/etc/os-release")
@@ -819,28 +898,30 @@ pub fn probe_local_os() -> Result<OsProbeResult, OsError> {
     let os_release = parse_os_release(&os_release_raw);
     let distro_family = os_release.distro_family;
 
-    let (packages, aur_packages, aur_helpers, third_party_repos) = match distro_family {
-        DistroFamily::DebianApt => {
-            let raw = run_command_lines("apt-mark", &["showmanual"])?;
-            let packages = filter_manual_packages(DistroFamily::DebianApt, &raw);
-            let repos = scan_apt_sources_dir(Path::new("/etc/apt/sources.list.d"));
-            (packages, Vec::new(), Vec::new(), repos)
+    let (native_spec, aur_spec) = package_probe_commands(distro_family);
+    let packages = match native_spec {
+        Some(spec) => {
+            let raw = run_command_spec(&spec)?;
+            filter_manual_packages(distro_family, &raw)
         }
-        DistroFamily::FedoraDnf => {
-            let raw =
-                run_command_lines("dnf", &["repoquery", "--userinstalled", "--qf", "%{name}"])?;
-            let packages = filter_manual_packages(DistroFamily::FedoraDnf, &raw);
-            (packages, Vec::new(), Vec::new(), Vec::new())
+        None => Vec::new(),
+    };
+    let aur_packages = match aur_spec {
+        Some(spec) => {
+            let raw = run_command_spec(&spec)?;
+            filter_manual_packages(distro_family, &raw)
         }
-        DistroFamily::ArchPacman => {
-            let raw_official = run_command_lines("pacman", &["-Qqen"])?;
-            let raw_aur = run_command_lines("pacman", &["-Qqem"])?;
-            let packages = filter_manual_packages(DistroFamily::ArchPacman, &raw_official);
-            let aur_packages = filter_manual_packages(DistroFamily::ArchPacman, &raw_aur);
-            let aur_helpers = detect_aur_helpers();
-            (packages, aur_packages, aur_helpers, Vec::new())
-        }
-        DistroFamily::Generic => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        None => Vec::new(),
+    };
+    let aur_helpers = if distro_family == DistroFamily::ArchPacman {
+        detect_aur_helpers()
+    } else {
+        Vec::new()
+    };
+    let third_party_repos = if distro_family == DistroFamily::DebianApt {
+        scan_apt_sources_dir(Path::new("/etc/apt/sources.list.d"))
+    } else {
+        Vec::new()
     };
 
     Ok(OsProbeResult {
@@ -853,25 +934,22 @@ pub fn probe_local_os() -> Result<OsProbeResult, OsError> {
     })
 }
 
-fn run_command_lines(program: &str, args: &[&str]) -> Result<Vec<String>, OsError> {
-    let output =
-        Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|err| OsError::CommandFailed {
-                command: format!("{program} {}", args.join(" ")),
-                reason: err.to_string(),
-            })?;
-    if !output.status.success() {
-        return Err(OsError::CommandFailed {
-            command: format!("{program} {}", args.join(" ")),
-            reason: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(ToString::to_string)
-        .collect())
+fn run_command_spec(spec: &PackageCommandSpec) -> Result<Vec<String>, OsError> {
+    let command = format!("{} {}", spec.program, spec.args.join(" "));
+    let output = Command::new(spec.program)
+        .args(spec.args)
+        .output()
+        .map_err(|err| OsError::CommandFailed {
+            command: command.clone(),
+            reason: err.to_string(),
+        })?;
+    interpret_command_lines(
+        &command,
+        output.status.code(),
+        &output.stdout,
+        &output.stderr,
+        spec.allow_empty_exit_one,
+    )
 }
 
 fn detect_aur_helpers() -> Vec<String> {
