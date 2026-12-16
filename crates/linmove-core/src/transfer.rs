@@ -9,24 +9,30 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::fcntl::AT_FDCWD;
 use nix::sys::stat::{utimensat, UtimensatFlags};
 use nix::sys::time::TimeSpec;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::sync::watch;
 
 use crate::framing::{
-    read_frame, should_compress, write_frame, TransferFileKind, WireFrame, CHUNK_SIZE,
+    decode_frame_payload, should_compress, write_frame, TransferFileKind, WireFrame, CHUNK_SIZE,
+    CHUNK_THRESHOLD, MAX_FRAME_LEN, PROTOCOL_HEADER_LEN,
 };
 use crate::model::{BackupRecord, FileCheckpoint, Role, SessionCheckpoint, TransferItem};
-use crate::safety::{check_excluded, validate_target_path, ExcludeReason, SafetyError};
+use crate::safety::{
+    check_excluded, validate_relative_target_from_dir, validate_target_path, ExcludeReason,
+    SafetyError,
+};
 
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_SESSION_ID_LEN: usize = 128;
+const CHECKPOINT_BATCH_FILES: usize = 32;
+const CHECKPOINT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -137,8 +143,24 @@ struct SenderEntry {
     mtime_secs: i64,
     mtime_nanos: u32,
     mode: u32,
+}
+
+#[derive(Debug, Clone)]
+struct SafeTargetPaths {
+    canonical_home: PathBuf,
+    safe_parent: PathBuf,
+    leaf_path: PathBuf,
+    resolved_full: PathBuf,
+}
+
+struct PreparedRegularFile {
+    size_bytes: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    mode: u32,
     chunk_count: u32,
-    file_blake3: Option<[u8; 32]>,
+    file_blake3: [u8; 32],
+    cached_chunk0: Option<Vec<u8>>,
 }
 
 /// Returns the default LinMove state directory (`$XDG_STATE_HOME/linmove` or `~/.local/state/linmove`).
@@ -253,6 +275,33 @@ fn blake3_hex(digest: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*digest).to_hex().to_string()
 }
 
+fn expected_chunk_count(size_bytes: u64) -> Result<u32, TransferError> {
+    let count = if size_bytes == 0 {
+        0
+    } else {
+        size_bytes.div_ceil(CHUNK_SIZE as u64)
+    };
+    u32::try_from(count).map_err(|_| {
+        TransferError::Protocol(format!(
+            "file size {size_bytes} exceeds maximum supported chunk count"
+        ))
+    })
+}
+
+fn expected_chunk_len(size_bytes: u64, chunk_index: u32) -> Result<usize, TransferError> {
+    let offset = u64::from(chunk_index) * CHUNK_SIZE as u64;
+    if offset >= size_bytes {
+        return Err(TransferError::Protocol(format!(
+            "chunk index {chunk_index} out of bounds for size {size_bytes}"
+        )));
+    }
+    Ok(((size_bytes - offset).min(CHUNK_SIZE as u64)) as usize)
+}
+
+fn mtime_nanos_clamped(meta: &fs::Metadata) -> u32 {
+    u32::try_from(meta.mtime_nsec().clamp(0, 999_999_999)).unwrap_or(0)
+}
+
 fn hash_file_blake3(path: &Path) -> io::Result<[u8; 32]> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
@@ -267,15 +316,53 @@ fn hash_file_blake3(path: &Path) -> io::Result<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
-fn read_chunk_from_file(path: &Path, chunk_index: u32, size_bytes: u64) -> io::Result<Vec<u8>> {
-    let offset = u64::from(chunk_index) * CHUNK_SIZE as u64;
-    if offset > size_bytes {
+fn prepare_regular_file(path: &Path) -> io::Result<PreparedRegularFile> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
         return Err(io::Error::new(
-            ErrorKind::UnexpectedEof,
-            "chunk offset past end of file",
+            ErrorKind::InvalidInput,
+            format!("expected regular file at `{}`", path.display()),
         ));
     }
-    let expected_len = ((size_bytes - offset).min(CHUNK_SIZE as u64)) as usize;
+    let size_bytes = meta.len();
+    let chunk_count = expected_chunk_count(size_bytes)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e.to_string()))?;
+    let mtime_secs = meta.mtime();
+    let mtime_nanos = mtime_nanos_clamped(&meta);
+    let mode = meta.mode() & 0o777;
+
+    if size_bytes <= CHUNK_SIZE as u64 {
+        let mut buf = Vec::with_capacity(size_bytes as usize);
+        File::open(path)?.read_to_end(&mut buf)?;
+        let file_blake3 = *blake3::hash(&buf).as_bytes();
+        let cached_chunk0 = if size_bytes > 0 { Some(buf) } else { None };
+        Ok(PreparedRegularFile {
+            size_bytes,
+            mtime_secs,
+            mtime_nanos,
+            mode,
+            chunk_count,
+            file_blake3,
+            cached_chunk0,
+        })
+    } else {
+        let file_blake3 = hash_file_blake3(path)?;
+        Ok(PreparedRegularFile {
+            size_bytes,
+            mtime_secs,
+            mtime_nanos,
+            mode,
+            chunk_count,
+            file_blake3,
+            cached_chunk0: None,
+        })
+    }
+}
+
+fn read_chunk_from_file(path: &Path, chunk_index: u32, size_bytes: u64) -> io::Result<Vec<u8>> {
+    let expected_len = expected_chunk_len(size_bytes, chunk_index)
+        .map_err(|e| io::Error::new(ErrorKind::UnexpectedEof, e.to_string()))?;
+    let offset = u64::from(chunk_index) * CHUNK_SIZE as u64;
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![0u8; expected_len];
@@ -315,10 +402,69 @@ fn part_file_path(target_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn resolve_leaf_path_safely(
+    home_dir: &Path,
+    rel_path: &Path,
+) -> Result<SafeTargetPaths, TransferError> {
+    let canonical_home = fs::canonicalize(home_dir).map_err(|source| TransferError::Safety {
+        path: home_dir.to_path_buf(),
+        source: SafetyError::Io {
+            path: home_dir.to_path_buf(),
+            source,
+        },
+    })?;
+    let resolved_full = validate_target_path(&canonical_home, rel_path).map_err(|source| {
+        TransferError::Safety {
+            path: rel_path.to_path_buf(),
+            source,
+        }
+    })?;
+    let norm = normalize_rel_path(rel_path)?;
+    let norm_path = Path::new(&norm);
+    let file_name = norm_path.file_name().ok_or_else(|| TransferError::Safety {
+        path: rel_path.to_path_buf(),
+        source: SafetyError::EmptyPath,
+    })?;
+    let safe_parent = match norm_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => validate_target_path(&canonical_home, parent).map_err(|source| {
+            TransferError::Safety {
+                path: rel_path.to_path_buf(),
+                source,
+            }
+        })?,
+        None => canonical_home.clone(),
+    };
+    let leaf_path = safe_parent.join(file_name);
+    Ok(SafeTargetPaths {
+        canonical_home,
+        safe_parent,
+        leaf_path,
+        resolved_full,
+    })
+}
+
+fn check_all_excluded(raw_rel: &Path, safe: &SafeTargetPaths) -> Option<ExcludeReason> {
+    if let Some(reason) = check_excluded(raw_rel) {
+        return Some(reason);
+    }
+    if let Ok(leaf_rel) = safe.leaf_path.strip_prefix(&safe.canonical_home) {
+        if let Some(reason) = check_excluded(leaf_rel) {
+            return Some(reason);
+        }
+    }
+    if let Ok(resolved_rel) = safe.resolved_full.strip_prefix(&safe.canonical_home) {
+        if let Some(reason) = check_excluded(resolved_rel) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
 fn validate_incoming_symlink_target(
-    dest_home: &Path,
+    safe: &SafeTargetPaths,
     rel_link_path: &Path,
     target: &str,
+    create_parent_dir: bool,
 ) -> Result<(), TransferError> {
     if target.is_empty() || target.contains('\0') {
         return Err(TransferError::SymlinkEscape {
@@ -335,15 +481,17 @@ fn validate_incoming_symlink_target(
         });
     }
 
-    let mut rel_parts: Vec<std::ffi::OsString> = rel_link_path
-        .parent()
-        .into_iter()
-        .flat_map(|p| p.components())
-        .filter_map(|c| match c {
-            Component::Normal(part) => Some(part.to_os_string()),
-            _ => None,
-        })
-        .collect();
+    let parent_rel = safe
+        .safe_parent
+        .strip_prefix(&safe.canonical_home)
+        .map_err(|_| TransferError::SymlinkEscape {
+            link_path: rel_link_path.to_path_buf(),
+            target: target.to_string(),
+        })?;
+    let mut depth = parent_rel
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
 
     for comp in target_path.components() {
         match comp {
@@ -355,30 +503,29 @@ fn validate_incoming_symlink_target(
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                if rel_parts.pop().is_none() {
+                if depth == 0 {
                     return Err(TransferError::SymlinkEscape {
                         link_path: rel_link_path.to_path_buf(),
                         target: target.to_string(),
                     });
                 }
+                depth -= 1;
             }
-            Component::Normal(part) => rel_parts.push(part.to_os_string()),
+            Component::Normal(_) => {
+                depth += 1;
+            }
         }
     }
 
-    let mut resolved_rel = PathBuf::new();
-    for part in rel_parts {
-        resolved_rel.push(part);
+    if create_parent_dir {
+        fs::create_dir_all(&safe.safe_parent)?;
     }
 
-    if !resolved_rel.as_os_str().is_empty() {
-        validate_target_path(dest_home, &resolved_rel).map_err(|_| {
-            TransferError::SymlinkEscape {
-                link_path: rel_link_path.to_path_buf(),
-                target: target.to_string(),
-            }
+    validate_relative_target_from_dir(&safe.canonical_home, &safe.safe_parent, target_path)
+        .map_err(|_| TransferError::SymlinkEscape {
+            link_path: rel_link_path.to_path_buf(),
+            target: target.to_string(),
         })?;
-    }
 
     Ok(())
 }
@@ -411,39 +558,6 @@ fn normalize_rel_path(rel_path: &Path) -> Result<String, TransferError> {
     Ok(parts.join("/"))
 }
 
-fn resolve_leaf_path_safely(home_dir: &Path, rel_path: &Path) -> Result<PathBuf, TransferError> {
-    let canonical_home = fs::canonicalize(home_dir).map_err(|source| TransferError::Safety {
-        path: home_dir.to_path_buf(),
-        source: SafetyError::Io {
-            path: home_dir.to_path_buf(),
-            source,
-        },
-    })?;
-    // First validate the full path (rejects traversal, NUL, absolute paths, and any escaping symlink).
-    let _ = validate_target_path(&canonical_home, rel_path).map_err(|source| {
-        TransferError::Safety {
-            path: rel_path.to_path_buf(),
-            source,
-        }
-    })?;
-    let norm = normalize_rel_path(rel_path)?;
-    let norm_path = Path::new(&norm);
-    let file_name = norm_path.file_name().ok_or_else(|| TransferError::Safety {
-        path: rel_path.to_path_buf(),
-        source: SafetyError::EmptyPath,
-    })?;
-    let safe_parent = match norm_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(parent) => validate_target_path(&canonical_home, parent).map_err(|source| {
-            TransferError::Safety {
-                path: rel_path.to_path_buf(),
-                source,
-            }
-        })?,
-        None => canonical_home,
-    };
-    Ok(safe_parent.join(file_name))
-}
-
 fn collect_sender_entries(
     source_home: &Path,
     items: &[TransferItem],
@@ -466,12 +580,22 @@ fn collect_sender_entries(
             excluded_count += 1;
             continue;
         }
-        let target_abs = resolve_leaf_path_safely(&canonical_home, rel)?;
-        let norm_rel = normalize_rel_path(rel)?;
+        let safe = resolve_leaf_path_safely(&canonical_home, rel)?;
+        if check_all_excluded(rel, &safe).is_some() {
+            excluded_count += 1;
+            continue;
+        }
+        let resolved_rel = safe
+            .leaf_path
+            .strip_prefix(&canonical_home)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| rel.to_path_buf());
+        let norm_rel = normalize_rel_path(&resolved_rel)?;
         let mut visited_dirs = HashSet::new();
         collect_path_recursive(
             &canonical_home,
-            &target_abs,
+            &safe.safe_parent,
+            &safe.leaf_path,
             Path::new(&norm_rel),
             &mut seen_rel,
             &mut visited_dirs,
@@ -484,8 +608,10 @@ fn collect_sender_entries(
     Ok((entries, excluded_count))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_path_recursive(
     canonical_home: &Path,
+    parent_dir: &Path,
     abs_path: &Path,
     rel_path: &Path,
     seen_rel: &mut HashSet<String>,
@@ -505,7 +631,13 @@ fn collect_path_recursive(
         let Some(target_str) = raw_target.to_str() else {
             return Ok(());
         };
-        if validate_incoming_symlink_target(canonical_home, rel_path, target_str).is_err() {
+        let safe_for_link = SafeTargetPaths {
+            canonical_home: canonical_home.to_path_buf(),
+            safe_parent: parent_dir.to_path_buf(),
+            leaf_path: abs_path.to_path_buf(),
+            resolved_full: abs_path.to_path_buf(),
+        };
+        if validate_incoming_symlink_target(&safe_for_link, rel_path, target_str, false).is_err() {
             return Ok(());
         }
         if seen_rel.insert(rel_str.clone()) {
@@ -517,10 +649,8 @@ fn collect_path_recursive(
                 },
                 size_bytes: 0,
                 mtime_secs: meta.mtime(),
-                mtime_nanos: meta.mtime_nsec().clamp(0, 999_999_999) as u32,
+                mtime_nanos: mtime_nanos_clamped(&meta),
                 mode: meta.mode() & 0o777,
-                chunk_count: 0,
-                file_blake3: None,
             });
         }
         return Ok(());
@@ -537,10 +667,8 @@ fn collect_path_recursive(
                 kind: TransferFileKind::Directory,
                 size_bytes: 0,
                 mtime_secs: meta.mtime(),
-                mtime_nanos: meta.mtime_nsec().clamp(0, 999_999_999) as u32,
+                mtime_nanos: mtime_nanos_clamped(&meta),
                 mode: meta.mode() & 0o777,
-                chunk_count: 0,
-                file_blake3: None,
             });
         }
         for child in fs::read_dir(abs_path)? {
@@ -560,6 +688,7 @@ fn collect_path_recursive(
             }
             collect_path_recursive(
                 canonical_home,
+                abs_path,
                 &child_abs,
                 &child_rel,
                 seen_rel,
@@ -573,22 +702,15 @@ fn collect_path_recursive(
 
     if meta.file_type().is_file() && seen_rel.insert(rel_str.clone()) {
         let size_bytes = meta.len();
-        let chunk_count = if size_bytes == 0 {
-            0
-        } else {
-            size_bytes.div_ceil(CHUNK_SIZE as u64) as u32
-        };
-        let digest = hash_file_blake3(abs_path)?;
+        let _ = expected_chunk_count(size_bytes)?;
         entries.push(SenderEntry {
             rel_path: rel_str,
             abs_path: abs_path.to_path_buf(),
             kind: TransferFileKind::Regular,
             size_bytes,
             mtime_secs: meta.mtime(),
-            mtime_nanos: meta.mtime_nsec().clamp(0, 999_999_999) as u32,
+            mtime_nanos: mtime_nanos_clamped(&meta),
             mode: meta.mode() & 0o777,
-            chunk_count,
-            file_blake3: Some(digest),
         });
     }
 
@@ -608,9 +730,63 @@ fn is_sender_rust_target(parent_dir: &Path, dir_path: &Path, rel_dir: &Path) -> 
             || dir_path.join("release").is_dir())
 }
 
+struct StreamFrameReader {
+    len_buf: [u8; 4],
+    len_pos: usize,
+    body_buf: Vec<u8>,
+    body_pos: usize,
+}
+
+impl StreamFrameReader {
+    fn new() -> Self {
+        Self {
+            len_buf: [0u8; 4],
+            len_pos: 0,
+            body_buf: Vec::new(),
+            body_pos: 0,
+        }
+    }
+
+    async fn read_next<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> io::Result<WireFrame> {
+        while self.len_pos < 4 {
+            let n = reader.read(&mut self.len_buf[self.len_pos..]).await?;
+            if n == 0 {
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, "early eof"));
+            }
+            self.len_pos += n;
+        }
+
+        if self.body_buf.is_empty() {
+            let payload_len = u32::from_be_bytes(self.len_buf) as usize;
+            if !(PROTOCOL_HEADER_LEN..=MAX_FRAME_LEN).contains(&payload_len) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid frame length {payload_len} (max {MAX_FRAME_LEN})"),
+                ));
+            }
+            self.body_buf = vec![0u8; payload_len];
+            self.body_pos = 0;
+        }
+
+        while self.body_pos < self.body_buf.len() {
+            let n = reader.read(&mut self.body_buf[self.body_pos..]).await?;
+            if n == 0 {
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, "early eof"));
+            }
+            self.body_pos += n;
+        }
+
+        self.len_pos = 0;
+        self.body_pos = 0;
+        let raw = std::mem::take(&mut self.body_buf);
+        decode_frame_payload(&raw)
+    }
+}
+
 struct ControlChannel<S> {
     reader: ReadHalf<S>,
     writer: WriteHalf<S>,
+    frame_reader: StreamFrameReader,
     control_rx: watch::Receiver<TransferControl>,
     watch_closed: bool,
     local_paused: bool,
@@ -623,11 +799,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlChannel<S> {
         Self {
             reader,
             writer,
+            frame_reader: StreamFrameReader::new(),
             control_rx,
             watch_closed: false,
             local_paused: false,
             peer_paused: false,
         }
+    }
+
+    fn is_pause_pending(&self) -> bool {
+        !self.watch_closed && *self.control_rx.borrow() == TransferControl::Paused
     }
 
     async fn send_frame(&mut self, frame: &WireFrame) -> Result<(), TransferError> {
@@ -648,63 +829,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlChannel<S> {
     }
 
     async fn handle_local_control_transition(&mut self) -> Result<(), TransferError> {
+        if self.watch_closed {
+            return Ok(());
+        }
         handle_control_parts(&mut self.writer, &self.control_rx, &mut self.local_paused).await
     }
 
     async fn wait_until_unpaused(&mut self) -> Result<(), TransferError> {
         self.handle_local_control_transition().await?;
         while self.local_paused || self.peer_paused {
-            if self.peer_paused {
-                let ControlChannel {
-                    reader,
-                    writer,
-                    control_rx,
-                    watch_closed,
-                    local_paused,
-                    peer_paused,
-                } = self;
-                let read_fut = read_frame(reader);
-                tokio::pin!(read_fut);
-                loop {
-                    tokio::select! {
-                        frame_res = &mut read_fut => {
-                            match frame_res? {
-                                WireFrame::Resume => {
-                                    *peer_paused = false;
-                                    break;
-                                }
-                                WireFrame::Pause => {
-                                    *peer_paused = true;
-                                    break;
-                                }
-                                WireFrame::Error { code, message } => {
-                                    return Err(map_peer_error(code, message));
-                                }
-                                other => {
-                                    return Err(TransferError::Protocol(format!(
-                                        "unexpected frame while paused: {other:?}"
-                                    )));
-                                }
-                            }
+            let ControlChannel {
+                reader,
+                writer,
+                frame_reader,
+                control_rx,
+                watch_closed,
+                local_paused,
+                peer_paused,
+            } = self;
+            tokio::select! {
+                frame_res = frame_reader.read_next(reader) => {
+                    match frame_res? {
+                        WireFrame::Resume => {
+                            *peer_paused = false;
                         }
-                        changed = control_rx.changed(), if !*watch_closed => {
-                            if changed.is_err() {
-                                *watch_closed = true;
-                            } else {
-                                handle_control_parts(writer, control_rx, local_paused).await?;
-                            }
+                        WireFrame::Pause => {
+                            *peer_paused = true;
+                        }
+                        WireFrame::Error { code, message } => {
+                            return Err(map_peer_error(code, message));
+                        }
+                        other => {
+                            return Err(TransferError::Protocol(format!(
+                                "unexpected frame while paused: {other:?}"
+                            )));
                         }
                     }
                 }
-            } else {
-                if self.watch_closed {
-                    return Ok(());
+                changed = control_rx.changed(), if !*watch_closed => {
+                    if changed.is_err() {
+                        *watch_closed = true;
+                        if *local_paused {
+                            *local_paused = false;
+                            write_frame(writer, &WireFrame::Resume)
+                                .await
+                                .map_err(TransferError::Io)?;
+                        }
+                    } else {
+                        handle_control_parts(writer, control_rx, local_paused).await?;
+                    }
                 }
-                if self.control_rx.changed().await.is_err() {
-                    self.watch_closed = true;
-                    return Ok(());
-                }
-                self.handle_local_control_transition().await?;
             }
         }
         Ok(())
@@ -716,25 +890,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlChannel<S> {
             let ControlChannel {
                 reader,
                 writer,
+                frame_reader,
                 control_rx,
                 watch_closed,
                 local_paused,
                 peer_paused,
             } = self;
-            let read_fut = read_frame(reader);
-            tokio::pin!(read_fut);
-            let frame = loop {
-                tokio::select! {
-                    frame_res = &mut read_fut => {
-                        break frame_res?;
-                    }
-                    changed = control_rx.changed(), if !*watch_closed => {
-                        if changed.is_err() {
-                            *watch_closed = true;
-                        } else {
-                            handle_control_parts(writer, control_rx, local_paused).await?;
+            let frame = tokio::select! {
+                frame_res = frame_reader.read_next(reader) => frame_res?,
+                changed = control_rx.changed(), if !*watch_closed => {
+                    if changed.is_err() {
+                        *watch_closed = true;
+                        if *local_paused {
+                            *local_paused = false;
+                            write_frame(writer, &WireFrame::Resume)
+                                .await
+                                .map_err(TransferError::Io)?;
                         }
+                    } else {
+                        handle_control_parts(writer, control_rx, local_paused).await?;
                     }
+                    continue;
                 }
             };
 
@@ -833,6 +1009,31 @@ fn compute_speed_bps(start: Instant, bytes_this_run: u64) -> u64 {
     }
 }
 
+struct SenderFlushState {
+    checkpoint_path: PathBuf,
+    checkpoint: SessionCheckpoint,
+    cp_index: BTreeMap<String, usize>,
+    dirty_files: usize,
+    last_flush: Instant,
+}
+
+impl SenderFlushState {
+    fn maybe_flush(&mut self, force: bool) -> Result<(), TransferError> {
+        if self.dirty_files == 0 {
+            return Ok(());
+        }
+        if force
+            || self.dirty_files >= CHECKPOINT_BATCH_FILES
+            || self.last_flush.elapsed() >= CHECKPOINT_FLUSH_INTERVAL
+        {
+            write_json_atomic(&self.checkpoint_path, &self.checkpoint)?;
+            self.dirty_files = 0;
+            self.last_flush = Instant::now();
+        }
+        Ok(())
+    }
+}
+
 /// Runs the Sender transfer state machine over any `AsyncRead + AsyncWrite + Unpin` stream.
 pub async fn run_sender<S, F>(
     stream: S,
@@ -852,19 +1053,64 @@ where
             .await
             .map_err(|e| TransferError::Io(io::Error::other(e)))??;
 
-    let total_files = entries.len() as u64;
-    let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
-
-    let mut checkpoint = load_session_checkpoint(&config.state_dir, &config.session_id)?
+    let checkpoint = load_session_checkpoint(&config.state_dir, &config.session_id)?
         .unwrap_or_else(|| SessionCheckpoint {
             session_id: config.session_id.clone(),
             peer_hostname: String::new(),
             created_at_secs: now_unix_secs(),
             files: Vec::new(),
         });
-    let mut cp_index = build_index_map(&checkpoint);
+    let cp_index = build_index_map(&checkpoint);
+    let mut state = SenderFlushState {
+        checkpoint_path: checkpoint_path.clone(),
+        checkpoint,
+        cp_index,
+        dirty_files: 0,
+        last_flush: Instant::now(),
+    };
+
+    let res = run_sender_loop(
+        stream,
+        &config,
+        &entries,
+        files_excluded,
+        control_rx,
+        &mut state,
+        &mut on_progress,
+    )
+    .await;
+
+    let flush_res = state.maybe_flush(true);
+    match res {
+        Ok(summary) => {
+            flush_res?;
+            Ok(summary)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sender_loop<S, F>(
+    stream: S,
+    config: &SenderConfig,
+    entries: &[SenderEntry],
+    files_excluded: u64,
+    control_rx: watch::Receiver<TransferControl>,
+    state: &mut SenderFlushState,
+    on_progress: &mut F,
+) -> Result<TransferSummary, TransferError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(TransferProgress),
+{
+    let total_files = entries.len() as u64;
+    let mut total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
 
     let mut ch = ControlChannel::new(stream, control_rx);
+    if ch.is_pause_pending() {
+        state.maybe_flush(true)?;
+    }
     ch.wait_until_unpaused().await?;
 
     ch.send_frame(&WireFrame::Hello {
@@ -884,11 +1130,11 @@ where
         } => {
             if session_id != config.session_id {
                 return Err(TransferError::SessionMismatch {
-                    expected: config.session_id,
+                    expected: config.session_id.clone(),
                     actual: session_id,
                 });
             }
-            checkpoint.peer_hostname = peer_hostname;
+            state.checkpoint.peer_hostname = peer_hostname;
         }
         other => {
             return Err(TransferError::Protocol(format!(
@@ -907,19 +1153,65 @@ where
     let mut discarded_stale_checkpoints = 0u64;
 
     for (idx, entry) in entries.iter().enumerate() {
+        if ch.is_pause_pending() {
+            state.maybe_flush(true)?;
+        }
         ch.wait_until_unpaused().await?;
-        let file_index = idx as u32;
+
+        let file_index = u32::try_from(idx).map_err(|_| {
+            TransferError::Protocol("number of transfer entries exceeds u32".to_string())
+        })?;
+
+        let (
+            live_size,
+            live_mtime_secs,
+            live_mtime_nanos,
+            live_mode,
+            live_chunk_count,
+            live_file_blake3,
+            mut cached_chunk0,
+        ) = match entry.kind {
+            TransferFileKind::Regular => {
+                let abs = entry.abs_path.clone();
+                let prep = tokio::task::spawn_blocking(move || prepare_regular_file(&abs))
+                    .await
+                    .map_err(|e| TransferError::Io(io::Error::other(e)))??;
+                if prep.size_bytes != entry.size_bytes {
+                    total_bytes = total_bytes
+                        .saturating_sub(entry.size_bytes)
+                        .saturating_add(prep.size_bytes);
+                }
+                (
+                    prep.size_bytes,
+                    prep.mtime_secs,
+                    prep.mtime_nanos,
+                    prep.mode,
+                    prep.chunk_count,
+                    Some(prep.file_blake3),
+                    prep.cached_chunk0,
+                )
+            }
+            TransferFileKind::Directory | TransferFileKind::Symlink { .. } => (
+                0,
+                entry.mtime_secs,
+                entry.mtime_nanos,
+                entry.mode,
+                0,
+                None,
+                None,
+            ),
+        };
 
         ch.send_frame(&WireFrame::FileMeta {
             file_index,
             rel_path: entry.rel_path.clone(),
             kind: entry.kind.clone(),
-            size_bytes: entry.size_bytes,
-            mtime_secs: entry.mtime_secs,
-            mtime_nanos: entry.mtime_nanos,
-            mode: entry.mode,
-            chunk_count: entry.chunk_count,
-            file_blake3: entry.file_blake3,
+            size_bytes: live_size,
+            mtime_secs: live_mtime_secs,
+            mtime_nanos: live_mtime_nanos,
+            mode: live_mode,
+            chunk_count: live_chunk_count,
+            file_blake3: live_file_blake3,
         })
         .await?;
 
@@ -945,25 +1237,27 @@ where
         }
 
         if file_complete {
-            bytes_done = bytes_done.saturating_add(entry.size_bytes);
+            bytes_done = bytes_done.saturating_add(live_size);
             files_done += 1;
-            if entry.chunk_count > 0 {
+            if live_chunk_count > 0 {
                 files_skipped_resumed += 1;
             } else {
                 files_transferred += 1;
             }
             upsert_file_checkpoint(
-                &mut checkpoint,
-                &mut cp_index,
+                &mut state.checkpoint,
+                &mut state.cp_index,
                 FileCheckpoint {
                     rel_path: entry.rel_path.clone(),
-                    size_bytes: entry.size_bytes,
-                    mtime_secs: entry.mtime_secs,
-                    completed_chunks: (0..entry.chunk_count).collect(),
-                    file_blake3: entry.file_blake3.as_ref().map(blake3_hex),
+                    size_bytes: live_size,
+                    mtime_secs: live_mtime_secs,
+                    completed_chunks: (0..live_chunk_count).collect(),
+                    file_blake3: live_file_blake3.as_ref().map(blake3_hex),
                 },
             );
-            write_json_atomic(&checkpoint_path, &checkpoint)?;
+            state.dirty_files += 1;
+            state.maybe_flush(live_size > CHUNK_THRESHOLD)?;
+
             on_progress(TransferProgress {
                 bytes_done,
                 total_bytes,
@@ -975,19 +1269,29 @@ where
             continue;
         }
 
-        let resumed_bytes = (u64::from(next_chunk) * CHUNK_SIZE as u64).min(entry.size_bytes);
+        let resumed_bytes = (u64::from(next_chunk) * CHUNK_SIZE as u64).min(live_size);
         bytes_done = bytes_done.saturating_add(resumed_bytes);
 
         let mut completed_chunks: Vec<u32> = (0..next_chunk).collect();
-        while !file_complete && next_chunk < entry.chunk_count {
+        while !file_complete && next_chunk < live_chunk_count {
+            if ch.is_pause_pending() {
+                state.maybe_flush(true)?;
+            }
             ch.wait_until_unpaused().await?;
 
             let abs_path = entry.abs_path.clone();
-            let size_bytes = entry.size_bytes;
             let chunk_idx = next_chunk;
             let rel_path_owned = entry.rel_path.clone();
+            let preloaded = if chunk_idx == 0 {
+                cached_chunk0.take()
+            } else {
+                None
+            };
             let (chunk_bytes, chunk_hash, compressed) = tokio::task::spawn_blocking(move || {
-                let data = read_chunk_from_file(&abs_path, chunk_idx, size_bytes)?;
+                let data = match preloaded {
+                    Some(buf) => buf,
+                    None => read_chunk_from_file(&abs_path, chunk_idx, live_size)?,
+                };
                 let hash = *blake3::hash(&data).as_bytes();
                 let compress = should_compress(Path::new(&rel_path_owned), &data);
                 Ok::<_, io::Error>((data, hash, compress))
@@ -1026,22 +1330,25 @@ where
             bytes_transferred = bytes_transferred.saturating_add(chunk_len);
             bytes_done = bytes_done.saturating_add(chunk_len);
 
-            upsert_file_checkpoint(
-                &mut checkpoint,
-                &mut cp_index,
-                FileCheckpoint {
-                    rel_path: entry.rel_path.clone(),
-                    size_bytes: entry.size_bytes,
-                    mtime_secs: entry.mtime_secs,
-                    completed_chunks: completed_chunks.clone(),
-                    file_blake3: if file_complete {
-                        entry.file_blake3.as_ref().map(blake3_hex)
-                    } else {
-                        None
+            if live_size > CHUNK_THRESHOLD || file_complete {
+                upsert_file_checkpoint(
+                    &mut state.checkpoint,
+                    &mut state.cp_index,
+                    FileCheckpoint {
+                        rel_path: entry.rel_path.clone(),
+                        size_bytes: live_size,
+                        mtime_secs: live_mtime_secs,
+                        completed_chunks: completed_chunks.clone(),
+                        file_blake3: if file_complete {
+                            live_file_blake3.as_ref().map(blake3_hex)
+                        } else {
+                            None
+                        },
                     },
-                },
-            );
-            write_json_atomic(&checkpoint_path, &checkpoint)?;
+                );
+                state.dirty_files += 1;
+                state.maybe_flush(live_size > CHUNK_THRESHOLD)?;
+            }
 
             on_progress(TransferProgress {
                 bytes_done,
@@ -1067,6 +1374,12 @@ where
         files_transferred += 1;
     }
 
+    if ch.is_pause_pending() {
+        state.maybe_flush(true)?;
+    }
+    ch.wait_until_unpaused().await?;
+    state.maybe_flush(true)?;
+
     ch.send_frame(&WireFrame::Done {
         files_done,
         bytes_done,
@@ -1083,7 +1396,7 @@ where
     }
 
     Ok(TransferSummary {
-        session_id: config.session_id,
+        session_id: config.session_id.clone(),
         files_transferred,
         files_skipped_resumed,
         files_excluded,
@@ -1092,7 +1405,7 @@ where
         chunks_sent_or_received: chunks_sent,
         discarded_stale_checkpoints,
         backups: Vec::new(),
-        checkpoint_path,
+        checkpoint_path: state.checkpoint_path.clone(),
     })
 }
 
@@ -1101,7 +1414,10 @@ fn record_backup(backups: &mut Vec<BackupRecord>, new_record: BackupRecord) {
         .iter_mut()
         .find(|b| b.target_path == new_record.target_path)
     {
-        if existing.backup_path.is_none() && new_record.backup_path.is_some() {
+        if !existing.created_new
+            && existing.backup_path.is_none()
+            && new_record.backup_path.is_some()
+        {
             *existing = new_record;
         }
         return;
@@ -1109,15 +1425,22 @@ fn record_backup(backups: &mut Vec<BackupRecord>, new_record: BackupRecord) {
     backups.push(new_record);
 }
 
-fn backup_existing_target(
+fn maybe_backup_existing_target(
     target_path: &Path,
     backup_root_for_session: &Path,
     rel_path: &Path,
+    existing_backups: &[BackupRecord],
 ) -> Result<BackupRecord, TransferError> {
     let target_str = target_path.to_string_lossy().into_owned();
     let meta = match fs::symlink_metadata(target_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(prev) = existing_backups
+                .iter()
+                .find(|b| b.target_path == target_str)
+            {
+                return Ok(prev.clone());
+            }
             return Ok(BackupRecord {
                 target_path: target_str,
                 backup_path: None,
@@ -1132,6 +1455,19 @@ fn backup_existing_target(
             "cannot overwrite existing directory `{}` with file/symlink",
             target_path.display()
         )));
+    }
+    if !meta.file_type().is_symlink() && !meta.file_type().is_file() {
+        return Err(TransferError::Protocol(format!(
+            "refusing to overwrite special file `{}`",
+            target_path.display()
+        )));
+    }
+
+    if let Some(prev) = existing_backups
+        .iter()
+        .find(|b| b.target_path == target_str)
+    {
+        return Ok(prev.clone());
     }
 
     let backup_path = backup_root_for_session.join(rel_path);
@@ -1152,7 +1488,7 @@ fn backup_existing_target(
         let link_target = fs::read_link(target_path)?;
         std::os::unix::fs::symlink(link_target, &backup_path)?;
         let mtime_secs = meta.mtime();
-        let mtime_nanos = meta.mtime_nsec().clamp(0, 999_999_999) as u32;
+        let mtime_nanos = mtime_nanos_clamped(&meta);
         let _ = set_mtime_nofollow(&backup_path, mtime_secs, mtime_nanos);
     } else {
         let mut tmp_os = backup_path.as_os_str().to_os_string();
@@ -1162,7 +1498,7 @@ fn backup_existing_target(
         fs::copy(target_path, &tmp_backup)?;
         fs::set_permissions(&tmp_backup, fs::Permissions::from_mode(meta.mode() & 0o777))?;
         let mtime_secs = meta.mtime();
-        let mtime_nanos = meta.mtime_nsec().clamp(0, 999_999_999) as u32;
+        let mtime_nanos = mtime_nanos_clamped(&meta);
         set_mtime_nofollow(&tmp_backup, mtime_secs, mtime_nanos)?;
         fs::rename(&tmp_backup, &backup_path)?;
     }
@@ -1174,37 +1510,33 @@ fn backup_existing_target(
     })
 }
 
-struct FinalizeFileParams<'a> {
-    part_path: &'a Path,
-    target_path: &'a Path,
-    backup_session_dir: &'a Path,
-    rel_path: &'a Path,
+fn verify_and_prepare_backup(
+    part_path: &Path,
+    target_path: &Path,
+    backup_session_dir: &Path,
+    rel_path: &Path,
     expected_blake3: [u8; 32],
+    existing_backups: &[BackupRecord],
+) -> Result<BackupRecord, TransferError> {
+    let actual_blake3 = hash_file_blake3(part_path)?;
+    if actual_blake3 != expected_blake3 {
+        return Err(TransferError::FileHashMismatch {
+            rel_path: rel_path.to_string_lossy().into_owned(),
+        });
+    }
+    maybe_backup_existing_target(target_path, backup_session_dir, rel_path, existing_backups)
+}
+
+fn commit_part_to_target(
+    part_path: &Path,
+    target_path: &Path,
     mode: u32,
     mtime_secs: i64,
     mtime_nanos: u32,
-}
-
-fn finalize_regular_file(params: FinalizeFileParams<'_>) -> Result<BackupRecord, TransferError> {
-    let actual_blake3 = hash_file_blake3(params.part_path)?;
-    if actual_blake3 != params.expected_blake3 {
-        return Err(TransferError::FileHashMismatch {
-            rel_path: params.rel_path.to_string_lossy().into_owned(),
-        });
-    }
-
-    let backup_record = backup_existing_target(
-        params.target_path,
-        params.backup_session_dir,
-        params.rel_path,
-    )?;
-    fs::set_permissions(
-        params.part_path,
-        fs::Permissions::from_mode(params.mode & 0o777),
-    )?;
-    set_mtime_nofollow(params.part_path, params.mtime_secs, params.mtime_nanos)?;
-    fs::rename(params.part_path, params.target_path)?;
-    Ok(backup_record)
+) -> io::Result<()> {
+    fs::set_permissions(part_path, fs::Permissions::from_mode(mode & 0o777))?;
+    set_mtime_nofollow(part_path, mtime_secs, mtime_nanos)?;
+    fs::rename(part_path, target_path)
 }
 
 fn truncate_part_file(part_path: &Path) -> io::Result<()> {
@@ -1357,26 +1689,34 @@ fn evaluate_regular_resume(
         });
     }
 
-    if let Some(chunk_map) = sidecar.chunk_hashes.get(rel_path) {
-        for chunk_idx in 0..contiguous {
-            let Some(saved_hex) = chunk_map.get(&chunk_idx) else {
-                truncate_part_file(part_path)?;
-                return Ok(ResumeCheckResult {
-                    next_chunk_index: 0,
-                    file_complete: false,
-                    discarded_stale: true,
-                });
-            };
-            let chunk_bytes = read_chunk_from_file(part_path, chunk_idx, size_bytes)?;
-            let actual_hex = blake3_hex(blake3::hash(&chunk_bytes).as_bytes());
-            if &actual_hex != saved_hex {
-                truncate_part_file(part_path)?;
-                return Ok(ResumeCheckResult {
-                    next_chunk_index: 0,
-                    file_complete: false,
-                    discarded_stale: true,
-                });
-            }
+    // Require recorded per-chunk hashes in sidecar whenever contiguous > 0.
+    let Some(chunk_map) = sidecar.chunk_hashes.get(rel_path) else {
+        truncate_part_file(part_path)?;
+        return Ok(ResumeCheckResult {
+            next_chunk_index: 0,
+            file_complete: false,
+            discarded_stale: true,
+        });
+    };
+
+    for chunk_idx in 0..contiguous {
+        let Some(saved_hex) = chunk_map.get(&chunk_idx) else {
+            truncate_part_file(part_path)?;
+            return Ok(ResumeCheckResult {
+                next_chunk_index: 0,
+                file_complete: false,
+                discarded_stale: true,
+            });
+        };
+        let chunk_bytes = read_chunk_from_file(part_path, chunk_idx, size_bytes)?;
+        let actual_hex = blake3_hex(blake3::hash(&chunk_bytes).as_bytes());
+        if &actual_hex != saved_hex {
+            truncate_part_file(part_path)?;
+            return Ok(ResumeCheckResult {
+                next_chunk_index: 0,
+                file_complete: false,
+                discarded_stale: true,
+            });
         }
     }
 
@@ -1387,15 +1727,37 @@ fn evaluate_regular_resume(
     })
 }
 
-fn persist_receiver_state(
-    checkpoint_path: &Path,
-    sidecar_path: &Path,
-    checkpoint: &SessionCheckpoint,
-    sidecar: &ResumeSidecar,
-) -> Result<(), TransferError> {
-    write_json_atomic(checkpoint_path, checkpoint)?;
-    write_json_atomic(sidecar_path, sidecar)?;
-    Ok(())
+struct ReceiverFlushState {
+    checkpoint_path: PathBuf,
+    sidecar_path: PathBuf,
+    checkpoint: SessionCheckpoint,
+    sidecar: ResumeSidecar,
+    cp_index: BTreeMap<String, usize>,
+    dirty_entries: usize,
+    last_flush: Instant,
+}
+
+impl ReceiverFlushState {
+    fn flush_sidecar_only(&self) -> Result<(), TransferError> {
+        write_json_atomic(&self.sidecar_path, &self.sidecar).map_err(TransferError::Io)
+    }
+
+    fn maybe_flush(&mut self, force: bool) -> Result<(), TransferError> {
+        if self.dirty_entries == 0 {
+            return Ok(());
+        }
+        if force
+            || self.dirty_entries >= CHECKPOINT_BATCH_FILES
+            || self.last_flush.elapsed() >= CHECKPOINT_FLUSH_INTERVAL
+        {
+            // Persist sidecar (chunk hashes & backup records) BEFORE checkpoint JSON.
+            write_json_atomic(&self.sidecar_path, &self.sidecar)?;
+            write_json_atomic(&self.checkpoint_path, &self.checkpoint)?;
+            self.dirty_entries = 0;
+            self.last_flush = Instant::now();
+        }
+        Ok(())
+    }
 }
 
 /// Runs the Receiver transfer state machine over any `AsyncRead + AsyncWrite + Unpin` stream.
@@ -1412,19 +1774,55 @@ where
     let checkpoint_path = session_checkpoint_path(&config.state_dir, &config.session_id)?;
     let sidecar_path = session_sidecar_path(&config.state_dir, &config.session_id)?;
     fs::create_dir_all(&config.dest_home)?;
-    let backup_session_dir = config.backup_dir.join(&config.session_id);
 
-    let mut checkpoint = load_session_checkpoint(&config.state_dir, &config.session_id)?
+    let checkpoint = load_session_checkpoint(&config.state_dir, &config.session_id)?
         .unwrap_or_else(|| SessionCheckpoint {
             session_id: config.session_id.clone(),
             peer_hostname: String::new(),
             created_at_secs: now_unix_secs(),
             files: Vec::new(),
         });
-    let mut sidecar = load_resume_sidecar(&sidecar_path)?;
-    let mut cp_index = build_index_map(&checkpoint);
+    let sidecar = load_resume_sidecar(&sidecar_path)?;
+    let cp_index = build_index_map(&checkpoint);
 
+    let mut state = ReceiverFlushState {
+        checkpoint_path,
+        sidecar_path,
+        checkpoint,
+        sidecar,
+        cp_index,
+        dirty_entries: 0,
+        last_flush: Instant::now(),
+    };
+
+    let res = run_receiver_loop(stream, &config, control_rx, &mut state, &mut on_progress).await;
+    let flush_res = state.maybe_flush(true);
+
+    match res {
+        Ok(summary) => {
+            flush_res?;
+            Ok(summary)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn run_receiver_loop<S, F>(
+    stream: S,
+    config: &ReceiverConfig,
+    control_rx: watch::Receiver<TransferControl>,
+    state: &mut ReceiverFlushState,
+    on_progress: &mut F,
+) -> Result<TransferSummary, TransferError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(TransferProgress),
+{
+    let backup_session_dir = config.backup_dir.join(&config.session_id);
     let mut ch = ControlChannel::new(stream, control_rx);
+    if ch.is_pause_pending() {
+        state.maybe_flush(true)?;
+    }
     ch.wait_until_unpaused().await?;
 
     match ch.read_next_data_frame().await? {
@@ -1438,11 +1836,11 @@ where
                 ch.send_error("session_mismatch", "session ID mismatch")
                     .await;
                 return Err(TransferError::SessionMismatch {
-                    expected: config.session_id,
+                    expected: config.session_id.clone(),
                     actual: session_id,
                 });
             }
-            checkpoint.peer_hostname = peer_hostname;
+            state.checkpoint.peer_hostname = peer_hostname;
         }
         other => {
             ch.send_error("protocol_error", "expected Sender Hello")
@@ -1477,14 +1875,18 @@ where
                 files_done,
                 bytes_done,
             } => {
-                persist_receiver_state(&checkpoint_path, &sidecar_path, &checkpoint, &sidecar)?;
+                if ch.is_pause_pending() {
+                    state.maybe_flush(true)?;
+                }
+                ch.wait_until_unpaused().await?;
+                state.maybe_flush(true)?;
                 ch.send_frame(&WireFrame::Done {
                     files_done,
                     bytes_done,
                 })
                 .await?;
                 return Ok(TransferSummary {
-                    session_id: config.session_id,
+                    session_id: config.session_id.clone(),
                     files_transferred,
                     files_skipped_resumed,
                     files_excluded: 0,
@@ -1492,8 +1894,8 @@ where
                     bytes_transferred,
                     chunks_sent_or_received: chunks_received,
                     discarded_stale_checkpoints,
-                    backups: sidecar.backups,
-                    checkpoint_path,
+                    backups: state.sidecar.backups.clone(),
+                    checkpoint_path: state.checkpoint_path.clone(),
                 });
             }
             WireFrame::FileMeta {
@@ -1508,7 +1910,14 @@ where
                 file_blake3,
             } => {
                 let rel_path_buf = PathBuf::from(&rel_path);
-                if let Some(reason) = check_excluded(&rel_path_buf) {
+                let safe = match resolve_leaf_path_safely(&config.dest_home, &rel_path_buf) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        ch.send_error("unsafe_path", &err.to_string()).await;
+                        return Err(err);
+                    }
+                };
+                if let Some(reason) = check_all_excluded(&rel_path_buf, &safe) {
                     ch.send_error("excluded_path", &format!("excluded path: {rel_path}"))
                         .await;
                     return Err(TransferError::ExcludedPath {
@@ -1517,62 +1926,76 @@ where
                     });
                 }
 
-                let target_path = match resolve_leaf_path_safely(&config.dest_home, &rel_path_buf) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        ch.send_error("unsafe_path", &err.to_string()).await;
-                        return Err(err);
-                    }
-                };
+                let target_path = safe.leaf_path.clone();
 
                 match kind {
                     TransferFileKind::Directory => {
-                        match fs::symlink_metadata(&target_path) {
-                            Ok(m) if m.file_type().is_dir() => {}
-                            Ok(_) => {
-                                let msg = format!(
-                                    "cannot replace non-directory `{}` with directory",
-                                    target_path.display()
-                                );
-                                ch.send_error("protocol_error", &msg).await;
-                                return Err(TransferError::Protocol(msg));
-                            }
-                            Err(e) if e.kind() == ErrorKind::NotFound => {
-                                fs::create_dir_all(&target_path)?;
-                                fs::set_permissions(
-                                    &target_path,
-                                    fs::Permissions::from_mode(mode & 0o777),
-                                )?;
-                                record_backup(
-                                    &mut sidecar.backups,
-                                    BackupRecord {
-                                        target_path: target_path.to_string_lossy().into_owned(),
-                                        backup_path: None,
-                                        created_new: true,
-                                    },
-                                );
-                            }
-                            Err(e) => return Err(TransferError::Io(e)),
+                        if size_bytes != 0 || chunk_count != 0 {
+                            let msg = format!(
+                                "invalid Directory metadata for `{rel_path}`: non-zero size/chunks"
+                            );
+                            ch.send_error("protocol_error", &msg).await;
+                            return Err(TransferError::Protocol(msg));
                         }
 
-                        files_transferred += 1;
-                        upsert_file_checkpoint(
-                            &mut checkpoint,
-                            &mut cp_index,
-                            FileCheckpoint {
-                                rel_path: rel_path.clone(),
-                                size_bytes: 0,
-                                mtime_secs,
-                                completed_chunks: Vec::new(),
-                                file_blake3: Some(String::new()),
-                            },
-                        );
-                        persist_receiver_state(
-                            &checkpoint_path,
-                            &sidecar_path,
-                            &checkpoint,
-                            &sidecar,
-                        )?;
+                        let already_done = state
+                            .cp_index
+                            .get(&rel_path)
+                            .and_then(|&i| state.checkpoint.files[i].file_blake3.as_ref())
+                            .is_some()
+                            && fs::symlink_metadata(&target_path)
+                                .is_ok_and(|m| m.file_type().is_dir());
+
+                        if already_done {
+                            files_skipped_resumed += 1;
+                        } else {
+                            match fs::symlink_metadata(&target_path) {
+                                Ok(m) if m.file_type().is_dir() => {}
+                                Ok(_) => {
+                                    let msg = format!(
+                                        "cannot replace non-directory `{}` with directory",
+                                        target_path.display()
+                                    );
+                                    ch.send_error("protocol_error", &msg).await;
+                                    return Err(TransferError::Protocol(msg));
+                                }
+                                Err(e) if e.kind() == ErrorKind::NotFound => {
+                                    fs::create_dir_all(&target_path)?;
+                                    fs::set_permissions(
+                                        &target_path,
+                                        fs::Permissions::from_mode(mode & 0o777),
+                                    )?;
+                                    record_backup(
+                                        &mut state.sidecar.backups,
+                                        BackupRecord {
+                                            target_path: target_path.to_string_lossy().into_owned(),
+                                            backup_path: None,
+                                            created_new: true,
+                                        },
+                                    );
+                                }
+                                Err(e) => return Err(TransferError::Io(e)),
+                            }
+
+                            files_transferred += 1;
+                            upsert_file_checkpoint(
+                                &mut state.checkpoint,
+                                &mut state.cp_index,
+                                FileCheckpoint {
+                                    rel_path: rel_path.clone(),
+                                    size_bytes: 0,
+                                    mtime_secs,
+                                    completed_chunks: Vec::new(),
+                                    file_blake3: Some(String::new()),
+                                },
+                            );
+                            state.dirty_entries += 1;
+                            state.maybe_flush(false)?;
+                        }
+
+                        if ch.is_pause_pending() {
+                            state.maybe_flush(true)?;
+                        }
                         ch.wait_until_unpaused().await?;
                         ch.send_frame(&WireFrame::Ack {
                             file_index,
@@ -1591,47 +2014,76 @@ where
                         });
                     }
                     TransferFileKind::Symlink { target } => {
-                        if let Err(err) = validate_incoming_symlink_target(
-                            &config.dest_home,
-                            &rel_path_buf,
-                            &target,
-                        ) {
+                        if size_bytes != 0 || chunk_count != 0 {
+                            let msg = format!(
+                                "invalid Symlink metadata for `{rel_path}`: non-zero size/chunks"
+                            );
+                            ch.send_error("protocol_error", &msg).await;
+                            return Err(TransferError::Protocol(msg));
+                        }
+
+                        if let Err(err) =
+                            validate_incoming_symlink_target(&safe, &rel_path_buf, &target, true)
+                        {
                             ch.send_error("symlink_escape", &err.to_string()).await;
                             return Err(err);
                         }
-                        if let Some(parent) = target_path.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        let backup_rec = backup_existing_target(
-                            &target_path,
-                            &backup_session_dir,
-                            &rel_path_buf,
-                        )?;
-                        let tmp_link = part_file_path(&target_path);
-                        let _ = fs::remove_file(&tmp_link);
-                        std::os::unix::fs::symlink(&target, &tmp_link)?;
-                        set_mtime_nofollow(&tmp_link, mtime_secs, mtime_nanos)?;
-                        fs::rename(&tmp_link, &target_path)?;
 
-                        record_backup(&mut sidecar.backups, backup_rec);
-                        files_transferred += 1;
-                        upsert_file_checkpoint(
-                            &mut checkpoint,
-                            &mut cp_index,
-                            FileCheckpoint {
-                                rel_path: rel_path.clone(),
-                                size_bytes: 0,
-                                mtime_secs,
-                                completed_chunks: Vec::new(),
-                                file_blake3: Some(String::new()),
-                            },
-                        );
-                        persist_receiver_state(
-                            &checkpoint_path,
-                            &sidecar_path,
-                            &checkpoint,
-                            &sidecar,
-                        )?;
+                        let already_done = state
+                            .cp_index
+                            .get(&rel_path)
+                            .and_then(|&i| state.checkpoint.files[i].file_blake3.as_ref())
+                            .is_some()
+                            && fs::symlink_metadata(&target_path)
+                                .is_ok_and(|m| m.file_type().is_symlink())
+                            && fs::read_link(&target_path).is_ok_and(|t| t == Path::new(&target));
+
+                        if already_done {
+                            files_skipped_resumed += 1;
+                        } else {
+                            let backup_rec = match maybe_backup_existing_target(
+                                &target_path,
+                                &backup_session_dir,
+                                &rel_path_buf,
+                                &state.sidecar.backups,
+                            ) {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    ch.send_error("backup_error", &err.to_string()).await;
+                                    return Err(err);
+                                }
+                            };
+                            let was_overwrite = !backup_rec.created_new;
+                            record_backup(&mut state.sidecar.backups, backup_rec);
+                            if was_overwrite {
+                                state.flush_sidecar_only()?;
+                            }
+
+                            let tmp_link = part_file_path(&target_path);
+                            let _ = fs::remove_file(&tmp_link);
+                            std::os::unix::fs::symlink(&target, &tmp_link)?;
+                            set_mtime_nofollow(&tmp_link, mtime_secs, mtime_nanos)?;
+                            fs::rename(&tmp_link, &target_path)?;
+
+                            files_transferred += 1;
+                            upsert_file_checkpoint(
+                                &mut state.checkpoint,
+                                &mut state.cp_index,
+                                FileCheckpoint {
+                                    rel_path: rel_path.clone(),
+                                    size_bytes: 0,
+                                    mtime_secs,
+                                    completed_chunks: Vec::new(),
+                                    file_blake3: Some(String::new()),
+                                },
+                            );
+                            state.dirty_entries += 1;
+                            state.maybe_flush(was_overwrite)?;
+                        }
+
+                        if ch.is_pause_pending() {
+                            state.maybe_flush(true)?;
+                        }
                         ch.wait_until_unpaused().await?;
                         ch.send_frame(&WireFrame::Ack {
                             file_index,
@@ -1650,19 +2102,38 @@ where
                         });
                     }
                     TransferFileKind::Regular => {
-                        let expected_blake3 = file_blake3.ok_or_else(|| {
-                            TransferError::Protocol(format!(
-                                "missing file_blake3 in FileMeta for `{rel_path}`"
-                            ))
-                        })?;
+                        let expected_count = match expected_chunk_count(size_bytes) {
+                            Ok(c) => c,
+                            Err(err) => {
+                                ch.send_error("protocol_error", &err.to_string()).await;
+                                return Err(err);
+                            }
+                        };
+                        if chunk_count != expected_count {
+                            let msg = format!(
+                                "chunk_count mismatch for `{rel_path}`: declared {chunk_count}, expected {expected_count} for {size_bytes} bytes"
+                            );
+                            ch.send_error("protocol_error", &msg).await;
+                            return Err(TransferError::Protocol(msg));
+                        }
+
+                        let expected_blake3 = match file_blake3 {
+                            Some(h) => h,
+                            None => {
+                                let msg =
+                                    format!("missing file_blake3 in FileMeta for `{rel_path}`");
+                                ch.send_error("protocol_error", &msg).await;
+                                return Err(TransferError::Protocol(msg));
+                            }
+                        };
                         let expected_hex = blake3_hex(&expected_blake3);
                         let part_path = part_file_path(&target_path);
                         bytes_total = bytes_total.saturating_add(size_bytes);
 
                         let resume_check = {
-                            let ck_clone = checkpoint.clone();
-                            let idx_clone = cp_index.clone();
-                            let sc_clone = sidecar.clone();
+                            let ck_clone = state.checkpoint.clone();
+                            let idx_clone = state.cp_index.clone();
+                            let sc_clone = state.sidecar.clone();
                             let rel_owned = rel_path.clone();
                             let target_owned = target_path.clone();
                             let part_owned = part_path.clone();
@@ -1687,16 +2158,23 @@ where
 
                         if resume_check.discarded_stale {
                             discarded_stale_checkpoints += 1;
-                            sidecar.chunk_hashes.remove(&rel_path);
+                            state.sidecar.chunk_hashes.remove(&rel_path);
                         }
-                        sidecar
+                        state
+                            .sidecar
                             .expected_file_blake3
-                            .insert(rel_path.clone(), expected_hex);
-                        sidecar.mtime_nanos.insert(rel_path.clone(), mtime_nanos);
+                            .insert(rel_path.clone(), expected_hex.clone());
+                        state
+                            .sidecar
+                            .mtime_nanos
+                            .insert(rel_path.clone(), mtime_nanos);
 
                         if resume_check.file_complete {
                             files_skipped_resumed += 1;
                             bytes_done_overall = bytes_done_overall.saturating_add(size_bytes);
+                            if ch.is_pause_pending() {
+                                state.maybe_flush(true)?;
+                            }
                             ch.wait_until_unpaused().await?;
                             ch.send_frame(&WireFrame::Ack {
                                 file_index,
@@ -1717,45 +2195,67 @@ where
                         }
 
                         if chunk_count == 0 {
-                            let backup_rec = {
-                                let part_owned = part_path.clone();
-                                let target_owned = target_path.clone();
-                                let backup_owned = backup_session_dir.clone();
-                                let rel_buf = rel_path_buf.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    finalize_regular_file(FinalizeFileParams {
-                                        part_path: &part_owned,
-                                        target_path: &target_owned,
-                                        backup_session_dir: &backup_owned,
-                                        rel_path: &rel_buf,
-                                        expected_blake3,
-                                        mode,
-                                        mtime_secs,
-                                        mtime_nanos,
-                                    })
-                                })
-                                .await
-                                .map_err(|e| TransferError::Io(io::Error::other(e)))??
+                            let part_owned = part_path.clone();
+                            let target_owned = target_path.clone();
+                            let backup_owned = backup_session_dir.clone();
+                            let rel_buf = rel_path_buf.clone();
+                            let existing_backups = state.sidecar.backups.clone();
+                            let backup_rec = tokio::task::spawn_blocking(move || {
+                                verify_and_prepare_backup(
+                                    &part_owned,
+                                    &target_owned,
+                                    &backup_owned,
+                                    &rel_buf,
+                                    expected_blake3,
+                                    &existing_backups,
+                                )
+                            })
+                            .await
+                            .map_err(|e| TransferError::Io(io::Error::other(e)))?;
+                            let backup_rec = match backup_rec {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    ch.send_error("finalize_error", &err.to_string()).await;
+                                    return Err(err);
+                                }
                             };
-                            record_backup(&mut sidecar.backups, backup_rec);
+                            let was_overwrite = !backup_rec.created_new;
+                            record_backup(&mut state.sidecar.backups, backup_rec);
+                            if was_overwrite {
+                                state.flush_sidecar_only()?;
+                            }
+                            let part_owned = part_path.clone();
+                            let target_owned = target_path.clone();
+                            tokio::task::spawn_blocking(move || {
+                                commit_part_to_target(
+                                    &part_owned,
+                                    &target_owned,
+                                    mode,
+                                    mtime_secs,
+                                    mtime_nanos,
+                                )
+                            })
+                            .await
+                            .map_err(|e| TransferError::Io(io::Error::other(e)))??;
+
                             files_transferred += 1;
                             upsert_file_checkpoint(
-                                &mut checkpoint,
-                                &mut cp_index,
+                                &mut state.checkpoint,
+                                &mut state.cp_index,
                                 FileCheckpoint {
                                     rel_path: rel_path.clone(),
                                     size_bytes: 0,
                                     mtime_secs,
                                     completed_chunks: Vec::new(),
-                                    file_blake3: Some(blake3_hex(&expected_blake3)),
+                                    file_blake3: Some(expected_hex),
                                 },
                             );
-                            persist_receiver_state(
-                                &checkpoint_path,
-                                &sidecar_path,
-                                &checkpoint,
-                                &sidecar,
-                            )?;
+                            state.dirty_entries += 1;
+                            state.maybe_flush(was_overwrite)?;
+
+                            if ch.is_pause_pending() {
+                                state.maybe_flush(true)?;
+                            }
                             ch.wait_until_unpaused().await?;
                             ch.send_frame(&WireFrame::Ack {
                                 file_index,
@@ -1764,6 +2264,14 @@ where
                                 discarded_stale_checkpoint: resume_check.discarded_stale,
                             })
                             .await?;
+                            on_progress(TransferProgress {
+                                bytes_done: bytes_done_overall,
+                                total_bytes: bytes_total,
+                                files_done: files_transferred + files_skipped_resumed,
+                                total_files: files_transferred + files_skipped_resumed,
+                                speed_bps: compute_speed_bps(start, bytes_transferred),
+                                current_path: rel_path,
+                            });
                             continue;
                         }
 
@@ -1775,8 +2283,8 @@ where
                         let mut completed_chunks: Vec<u32> =
                             (0..resume_check.next_chunk_index).collect();
                         upsert_file_checkpoint(
-                            &mut checkpoint,
-                            &mut cp_index,
+                            &mut state.checkpoint,
+                            &mut state.cp_index,
                             FileCheckpoint {
                                 rel_path: rel_path.clone(),
                                 size_bytes,
@@ -1785,13 +2293,14 @@ where
                                 file_blake3: None,
                             },
                         );
-                        persist_receiver_state(
-                            &checkpoint_path,
-                            &sidecar_path,
-                            &checkpoint,
-                            &sidecar,
-                        )?;
+                        state.dirty_entries += 1;
+                        if resume_check.discarded_stale && size_bytes > CHUNK_THRESHOLD {
+                            state.maybe_flush(true)?;
+                        }
 
+                        if ch.is_pause_pending() {
+                            state.maybe_flush(true)?;
+                        }
                         ch.wait_until_unpaused().await?;
                         ch.send_frame(&WireFrame::Ack {
                             file_index,
@@ -1820,9 +2329,27 @@ where
                             };
 
                             if recv_file_idx != file_index || chunk_idx != next_expected {
-                                return Err(TransferError::Protocol(format!(
+                                let msg = format!(
                                     "out-of-order chunk: expected ({file_index}, {next_expected}), got ({recv_file_idx}, {chunk_idx})"
-                                )));
+                                );
+                                ch.send_error("protocol_error", &msg).await;
+                                return Err(TransferError::Protocol(msg));
+                            }
+
+                            let expected_len = match expected_chunk_len(size_bytes, chunk_idx) {
+                                Ok(l) => l,
+                                Err(err) => {
+                                    ch.send_error("protocol_error", &err.to_string()).await;
+                                    return Err(err);
+                                }
+                            };
+                            if data.len() != expected_len {
+                                let msg = format!(
+                                    "chunk {chunk_idx} size mismatch for `{rel_path}`: got {}, expected {expected_len}",
+                                    data.len()
+                                );
+                                ch.send_error("protocol_error", &msg).await;
+                                return Err(TransferError::Protocol(msg));
                             }
 
                             let part_owned = part_path.clone();
@@ -1848,7 +2375,8 @@ where
                             bytes_transferred = bytes_transferred.saturating_add(data_len);
                             bytes_done_overall = bytes_done_overall.saturating_add(data_len);
                             completed_chunks.push(chunk_idx);
-                            sidecar
+                            state
+                                .sidecar
                                 .chunk_hashes
                                 .entry(rel_path.clone())
                                 .or_default()
@@ -1857,48 +2385,75 @@ where
 
                             let is_last_chunk = next_expected == chunk_count;
                             let mut completed_hex = None;
+                            let mut was_overwrite = false;
                             if is_last_chunk {
                                 let part_owned = part_path.clone();
                                 let target_owned = target_path.clone();
                                 let backup_owned = backup_session_dir.clone();
                                 let rel_buf = rel_path_buf.clone();
+                                let existing_backups = state.sidecar.backups.clone();
                                 let backup_rec = tokio::task::spawn_blocking(move || {
-                                    finalize_regular_file(FinalizeFileParams {
-                                        part_path: &part_owned,
-                                        target_path: &target_owned,
-                                        backup_session_dir: &backup_owned,
-                                        rel_path: &rel_buf,
+                                    verify_and_prepare_backup(
+                                        &part_owned,
+                                        &target_owned,
+                                        &backup_owned,
+                                        &rel_buf,
                                         expected_blake3,
+                                        &existing_backups,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| TransferError::Io(io::Error::other(e)))?;
+                                let backup_rec = match backup_rec {
+                                    Ok(r) => r,
+                                    Err(err) => {
+                                        ch.send_error("finalize_error", &err.to_string()).await;
+                                        return Err(err);
+                                    }
+                                };
+                                was_overwrite = !backup_rec.created_new;
+                                record_backup(&mut state.sidecar.backups, backup_rec);
+                                if was_overwrite {
+                                    state.flush_sidecar_only()?;
+                                }
+
+                                let part_owned = part_path.clone();
+                                let target_owned = target_path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    commit_part_to_target(
+                                        &part_owned,
+                                        &target_owned,
                                         mode,
                                         mtime_secs,
                                         mtime_nanos,
-                                    })
+                                    )
                                 })
                                 .await
                                 .map_err(|e| TransferError::Io(io::Error::other(e)))??;
-                                record_backup(&mut sidecar.backups, backup_rec);
-                                completed_hex = Some(blake3_hex(&expected_blake3));
+
+                                completed_hex = Some(expected_hex.clone());
                                 files_transferred += 1;
                             }
 
-                            upsert_file_checkpoint(
-                                &mut checkpoint,
-                                &mut cp_index,
-                                FileCheckpoint {
-                                    rel_path: rel_path.clone(),
-                                    size_bytes,
-                                    mtime_secs,
-                                    completed_chunks: completed_chunks.clone(),
-                                    file_blake3: completed_hex,
-                                },
-                            );
-                            persist_receiver_state(
-                                &checkpoint_path,
-                                &sidecar_path,
-                                &checkpoint,
-                                &sidecar,
-                            )?;
+                            if size_bytes > CHUNK_THRESHOLD || is_last_chunk {
+                                upsert_file_checkpoint(
+                                    &mut state.checkpoint,
+                                    &mut state.cp_index,
+                                    FileCheckpoint {
+                                        rel_path: rel_path.clone(),
+                                        size_bytes,
+                                        mtime_secs,
+                                        completed_chunks: completed_chunks.clone(),
+                                        file_blake3: completed_hex,
+                                    },
+                                );
+                                state.dirty_entries += 1;
+                                state.maybe_flush(size_bytes > CHUNK_THRESHOLD || was_overwrite)?;
+                            }
 
+                            if ch.is_pause_pending() {
+                                state.maybe_flush(true)?;
+                            }
                             ch.wait_until_unpaused().await?;
                             ch.send_frame(&WireFrame::Ack {
                                 file_index,

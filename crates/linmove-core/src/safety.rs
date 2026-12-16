@@ -377,6 +377,51 @@ pub fn validate_target_path(home_dir: &Path, rel_path: &Path) -> Result<PathBuf,
     Ok(resolved)
 }
 
+/// Validates that a relative `target` path evaluated from `safe_parent` (already inside `home_dir`)
+/// resolves strictly inside `home_dir` under POSIX symlink and `..` rules.
+pub fn validate_relative_target_from_dir(
+    home_dir: &Path,
+    safe_parent: &Path,
+    target: &Path,
+) -> Result<PathBuf, SafetyError> {
+    if home_dir.as_os_str().as_bytes().contains(&0)
+        || safe_parent.as_os_str().as_bytes().contains(&0)
+        || target.as_os_str().as_bytes().contains(&0)
+    {
+        return Err(SafetyError::NulByteInPath);
+    }
+
+    for comp in target.components() {
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            return Err(SafetyError::AbsolutePath(target.to_path_buf()));
+        }
+    }
+
+    let canonical_home = fs::canonicalize(home_dir).map_err(|source| SafetyError::Io {
+        path: home_dir.to_path_buf(),
+        source,
+    })?;
+    let canonical_parent = fs::canonicalize(safe_parent).map_err(|source| SafetyError::Io {
+        path: safe_parent.to_path_buf(),
+        source,
+    })?;
+    if !canonical_parent.starts_with(&canonical_home) {
+        return Err(SafetyError::SymlinkEscape {
+            home: canonical_home,
+            resolved: canonical_parent,
+        });
+    }
+
+    let (resolved, _) = resolve_posix(&canonical_parent, target, &canonical_home, 0)?;
+    if !resolved.starts_with(&canonical_home) {
+        return Err(SafetyError::SymlinkEscape {
+            home: canonical_home,
+            resolved,
+        });
+    }
+    Ok(resolved)
+}
+
 fn verify_symlink_within_home(
     link_path: &Path,
     canonical_home: &Path,

@@ -18,7 +18,7 @@ pub const CHUNK_THRESHOLD: u64 = 16 * 1024 * 1024;
 /// Hard maximum encoded frame length (8 MiB) enforced before allocating read buffers.
 pub const MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
 
-const PROTOCOL_HEADER_LEN: usize = 2;
+pub(crate) const PROTOCOL_HEADER_LEN: usize = 2;
 const CHUNK_HEADER_LEN: usize = 4 + 4 + 32;
 const ZSTD_LEVEL: i32 = 3;
 const MAX_ZSTD_WINDOW_LOG: u32 = 23; // 8 MiB max decompression window
@@ -320,7 +320,9 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &WireFrame) ->
             format!("frame length {payload_len} exceeds MAX_FRAME_LEN {MAX_FRAME_LEN}"),
         ));
     }
-    out[0..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    let payload_len_u32 = u32::try_from(payload_len)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "frame length overflows u32"))?;
+    out[0..4].copy_from_slice(&payload_len_u32.to_be_bytes());
     out[4] = tag;
     out[5] = flags;
 
@@ -328,21 +330,14 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &WireFrame) ->
     w.flush().await
 }
 
-/// Reads and decodes a length-prefixed [`WireFrame`] (`<= MAX_FRAME_LEN`),
-/// enforcing bounded `zstd` decompression capped at [`CHUNK_SIZE`].
-pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<WireFrame> {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf).await?;
-    let payload_len = u32::from_be_bytes(len_buf) as usize;
-    if !(PROTOCOL_HEADER_LEN..=MAX_FRAME_LEN).contains(&payload_len) {
+/// Validates and decodes an encoded frame payload (`[tag, flags, body...]`).
+pub(crate) fn decode_frame_payload(buf: &[u8]) -> io::Result<WireFrame> {
+    if buf.len() < PROTOCOL_HEADER_LEN {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            format!("invalid frame length {payload_len} (max {MAX_FRAME_LEN})"),
+            "frame payload shorter than protocol header",
         ));
     }
-
-    let mut buf = vec![0u8; payload_len];
-    r.read_exact(&mut buf).await?;
 
     let tag = buf[0];
     let flags = buf[1];
@@ -461,6 +456,24 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<WireFrame
             format!("unknown wire frame tag {other}"),
         )),
     }
+}
+
+/// Reads and decodes a length-prefixed [`WireFrame`] (`<= MAX_FRAME_LEN`),
+/// enforcing bounded `zstd` decompression capped at [`CHUNK_SIZE`].
+pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<WireFrame> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf).await?;
+    let payload_len = u32::from_be_bytes(len_buf) as usize;
+    if !(PROTOCOL_HEADER_LEN..=MAX_FRAME_LEN).contains(&payload_len) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid frame length {payload_len} (max {MAX_FRAME_LEN})"),
+        ));
+    }
+
+    let mut buf = vec![0u8; payload_len];
+    r.read_exact(&mut buf).await?;
+    decode_frame_payload(&buf)
 }
 
 fn decompress_chunk_bounded(compressed: &[u8]) -> io::Result<Vec<u8>> {
