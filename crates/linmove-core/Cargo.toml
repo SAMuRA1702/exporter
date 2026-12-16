@@ -9,10 +9,12 @@ default = []
 test-helpers = []
 
 [dependencies]
+async-trait = "0.1"
 blake3 = "1"
 getrandom = "0.4"
 mdns-sd = "0.23"
 nix = { version = "0.32", features = ["fs"] }
+oo7 = { version = "0.7", default-features = false, features = ["tokio", "native_crypto"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
