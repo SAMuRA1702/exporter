@@ -2314,3 +2314,115 @@ async fn regression_per_file_hashing_and_batched_checkpoint_persistence() {
         .unwrap();
     assert_eq!(ck.files.len(), 81);
 }
+
+#[tokio::test]
+async fn regression_receiver_starting_paused_buffers_hello_and_resumes_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_home = tmp.path().join("src");
+    let dst_home = tmp.path().join("dst");
+    fs::create_dir_all(&src_home).unwrap();
+    fs::create_dir_all(&dst_home).unwrap();
+
+    fs::write(src_home.join("note.txt"), b"hello paused receiver").unwrap();
+    let items = vec![TransferItem {
+        rel_path: "note.txt".into(),
+        size_bytes: 21,
+        is_dir: false,
+        category: "files".into(),
+    }];
+
+    let (s_stream, r_stream) = tokio::io::duplex(64 * 1024);
+    let (_s_tx, s_ctrl) = watch::channel(TransferControl::Running);
+    // Receiver starts in Paused state while Sender immediately writes Hello.
+    let (r_tx, r_ctrl) = watch::channel(TransferControl::Paused);
+
+    let s_handle = tokio::spawn(run_sender(
+        s_stream,
+        SenderConfig {
+            session_id: "sess-recv-start-paused".into(),
+            local_hostname: "old".into(),
+            source_home: src_home.clone(),
+            items,
+            state_dir: tmp.path().join("src_state"),
+        },
+        s_ctrl,
+        |_| {},
+    ));
+    let r_handle = tokio::spawn(run_receiver(
+        r_stream,
+        ReceiverConfig {
+            session_id: "sess-recv-start-paused".into(),
+            local_hostname: "new".into(),
+            dest_home: dst_home.clone(),
+            state_dir: tmp.path().join("dst_state"),
+            backup_dir: tmp.path().join("backup"),
+        },
+        r_ctrl,
+        |_| {},
+    ));
+
+    // Allow Sender's Hello frame to arrive while Receiver is paused.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !r_handle.is_finished(),
+        "receiver must stay paused without erroring on in-flight Hello"
+    );
+
+    r_tx.send(TransferControl::Running).unwrap();
+    let (s_res, r_res) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(s_handle, r_handle)
+    })
+    .await
+    .expect("resumed receiver must complete promptly");
+
+    s_res.unwrap().unwrap();
+    r_res.unwrap().unwrap();
+    assert_eq!(
+        fs::read_to_string(dst_home.join("note.txt")).unwrap(),
+        "hello paused receiver"
+    );
+}
+
+#[tokio::test]
+async fn regression_paused_receiver_rejects_excessive_in_flight_frames() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dst_home = tmp.path().join("dst");
+    fs::create_dir_all(&dst_home).unwrap();
+
+    let (mut s_stream, r_stream) = tokio::io::duplex(64 * 1024);
+    let (_r_tx, r_ctrl) = watch::channel(TransferControl::Paused);
+
+    let recv_handle = tokio::spawn(run_receiver(
+        r_stream,
+        ReceiverConfig {
+            session_id: "sess-paused-flood".into(),
+            local_hostname: "new".into(),
+            dest_home: dst_home,
+            state_dir: tmp.path().join("dst_state"),
+            backup_dir: tmp.path().join("backup"),
+        },
+        r_ctrl,
+        |_| {},
+    ));
+
+    // Read Receiver's initial Pause notification, then send > 4 unrequested data frames while paused.
+    let first = read_frame(&mut s_stream).await.unwrap();
+    assert!(matches!(first, WireFrame::Pause));
+    for i in 0..5 {
+        let frame = WireFrame::Hello {
+            session_id: "sess-paused-flood".into(),
+            peer_hostname: format!("peer-{i}"),
+            role: Role::Sender,
+            protocol_version: 1,
+        };
+        if write_frame(&mut s_stream, &frame).await.is_err() {
+            break;
+        }
+    }
+
+    let recv_res = tokio::time::timeout(Duration::from_secs(3), recv_handle)
+        .await
+        .expect("receiver must reject frame flood promptly")
+        .unwrap();
+    assert!(matches!(recv_res, Err(TransferError::Protocol(_))));
+}

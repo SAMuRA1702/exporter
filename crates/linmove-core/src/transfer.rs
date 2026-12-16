@@ -2,7 +2,7 @@
 //! path-traversal/symlink-escape validation, backup recording, metadata preservation,
 //! and `Pause`/`Resume`/`Cancelled` control over generic `AsyncRead + AsyncWrite`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -31,6 +31,7 @@ use crate::safety::{
 
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_SESSION_ID_LEN: usize = 128;
+const MAX_PENDING_PAUSED_FRAMES: usize = 4;
 const CHECKPOINT_BATCH_FILES: usize = 32;
 const CHECKPOINT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -791,6 +792,7 @@ struct ControlChannel<S> {
     watch_closed: bool,
     local_paused: bool,
     peer_paused: bool,
+    pending_frames: VecDeque<WireFrame>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ControlChannel<S> {
@@ -804,6 +806,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlChannel<S> {
             watch_closed: false,
             local_paused: false,
             peer_paused: false,
+            pending_frames: VecDeque::new(),
         }
     }
 
@@ -846,6 +849,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlChannel<S> {
                 watch_closed,
                 local_paused,
                 peer_paused,
+                pending_frames,
             } = self;
             tokio::select! {
                 frame_res = frame_reader.read_next(reader) => {
@@ -860,9 +864,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlChannel<S> {
                             return Err(map_peer_error(code, message));
                         }
                         other => {
-                            return Err(TransferError::Protocol(format!(
-                                "unexpected frame while paused: {other:?}"
-                            )));
+                            if pending_frames.len() >= MAX_PENDING_PAUSED_FRAMES {
+                                return Err(TransferError::Protocol(format!(
+                                    "too many in-flight frames while paused (limit {MAX_PENDING_PAUSED_FRAMES}): {other:?}"
+                                )));
+                            }
+                            pending_frames.push_back(other);
                         }
                     }
                 }
@@ -886,6 +893,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlChannel<S> {
 
     async fn read_next_data_frame(&mut self) -> Result<WireFrame, TransferError> {
         self.handle_local_control_transition().await?;
+        if let Some(frame) = self.pending_frames.pop_front() {
+            return Ok(frame);
+        }
         loop {
             let ControlChannel {
                 reader,
@@ -895,6 +905,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlChannel<S> {
                 watch_closed,
                 local_paused,
                 peer_paused,
+                ..
             } = self;
             let frame = tokio::select! {
                 frame_res = frame_reader.read_next(reader) => frame_res?,
@@ -1409,37 +1420,26 @@ where
     })
 }
 
-fn record_backup(backups: &mut Vec<BackupRecord>, new_record: BackupRecord) {
-    if let Some(existing) = backups
-        .iter_mut()
-        .find(|b| b.target_path == new_record.target_path)
-    {
-        if !existing.created_new
-            && existing.backup_path.is_none()
-            && new_record.backup_path.is_some()
-        {
-            *existing = new_record;
-        }
-        return;
-    }
-    backups.push(new_record);
+fn build_backup_index(backups: &[BackupRecord]) -> HashMap<String, usize> {
+    backups
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.target_path.clone(), i))
+        .collect()
 }
 
 fn maybe_backup_existing_target(
     target_path: &Path,
     backup_root_for_session: &Path,
     rel_path: &Path,
-    existing_backups: &[BackupRecord],
+    existing_backup: Option<BackupRecord>,
 ) -> Result<BackupRecord, TransferError> {
     let target_str = target_path.to_string_lossy().into_owned();
     let meta = match fs::symlink_metadata(target_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            if let Some(prev) = existing_backups
-                .iter()
-                .find(|b| b.target_path == target_str)
-            {
-                return Ok(prev.clone());
+            if let Some(prev) = existing_backup {
+                return Ok(prev);
             }
             return Ok(BackupRecord {
                 target_path: target_str,
@@ -1463,11 +1463,8 @@ fn maybe_backup_existing_target(
         )));
     }
 
-    if let Some(prev) = existing_backups
-        .iter()
-        .find(|b| b.target_path == target_str)
-    {
-        return Ok(prev.clone());
+    if let Some(prev) = existing_backup {
+        return Ok(prev);
     }
 
     let backup_path = backup_root_for_session.join(rel_path);
@@ -1516,7 +1513,7 @@ fn verify_and_prepare_backup(
     backup_session_dir: &Path,
     rel_path: &Path,
     expected_blake3: [u8; 32],
-    existing_backups: &[BackupRecord],
+    existing_backup: Option<BackupRecord>,
 ) -> Result<BackupRecord, TransferError> {
     let actual_blake3 = hash_file_blake3(part_path)?;
     if actual_blake3 != expected_blake3 {
@@ -1524,7 +1521,7 @@ fn verify_and_prepare_backup(
             rel_path: rel_path.to_string_lossy().into_owned(),
         });
     }
-    maybe_backup_existing_target(target_path, backup_session_dir, rel_path, existing_backups)
+    maybe_backup_existing_target(target_path, backup_session_dir, rel_path, existing_backup)
 }
 
 fn commit_part_to_target(
@@ -1733,11 +1730,36 @@ struct ReceiverFlushState {
     checkpoint: SessionCheckpoint,
     sidecar: ResumeSidecar,
     cp_index: BTreeMap<String, usize>,
+    backup_index: HashMap<String, usize>,
     dirty_entries: usize,
     last_flush: Instant,
 }
 
 impl ReceiverFlushState {
+    fn existing_backup(&self, target_path: &Path) -> Option<BackupRecord> {
+        let key = target_path.to_string_lossy();
+        self.backup_index
+            .get(key.as_ref())
+            .map(|&idx| self.sidecar.backups[idx].clone())
+    }
+
+    fn record_backup(&mut self, new_record: BackupRecord) {
+        if let Some(&idx) = self.backup_index.get(&new_record.target_path) {
+            let existing = &mut self.sidecar.backups[idx];
+            if !existing.created_new
+                && existing.backup_path.is_none()
+                && new_record.backup_path.is_some()
+            {
+                *existing = new_record;
+            }
+            return;
+        }
+        let idx = self.sidecar.backups.len();
+        self.backup_index
+            .insert(new_record.target_path.clone(), idx);
+        self.sidecar.backups.push(new_record);
+    }
+
     fn flush_sidecar_only(&self) -> Result<(), TransferError> {
         write_json_atomic(&self.sidecar_path, &self.sidecar).map_err(TransferError::Io)
     }
@@ -1784,6 +1806,7 @@ where
         });
     let sidecar = load_resume_sidecar(&sidecar_path)?;
     let cp_index = build_index_map(&checkpoint);
+    let backup_index = build_backup_index(&sidecar.backups);
 
     let mut state = ReceiverFlushState {
         checkpoint_path,
@@ -1791,6 +1814,7 @@ where
         checkpoint,
         sidecar,
         cp_index,
+        backup_index,
         dirty_entries: 0,
         last_flush: Instant::now(),
     };
@@ -1965,14 +1989,11 @@ where
                                         &target_path,
                                         fs::Permissions::from_mode(mode & 0o777),
                                     )?;
-                                    record_backup(
-                                        &mut state.sidecar.backups,
-                                        BackupRecord {
-                                            target_path: target_path.to_string_lossy().into_owned(),
-                                            backup_path: None,
-                                            created_new: true,
-                                        },
-                                    );
+                                    state.record_backup(BackupRecord {
+                                        target_path: target_path.to_string_lossy().into_owned(),
+                                        backup_path: None,
+                                        created_new: true,
+                                    });
                                 }
                                 Err(e) => return Err(TransferError::Io(e)),
                             }
@@ -2041,11 +2062,12 @@ where
                         if already_done {
                             files_skipped_resumed += 1;
                         } else {
+                            let existing_backup = state.existing_backup(&target_path);
                             let backup_rec = match maybe_backup_existing_target(
                                 &target_path,
                                 &backup_session_dir,
                                 &rel_path_buf,
-                                &state.sidecar.backups,
+                                existing_backup,
                             ) {
                                 Ok(r) => r,
                                 Err(err) => {
@@ -2054,7 +2076,7 @@ where
                                 }
                             };
                             let was_overwrite = !backup_rec.created_new;
-                            record_backup(&mut state.sidecar.backups, backup_rec);
+                            state.record_backup(backup_rec);
                             if was_overwrite {
                                 state.flush_sidecar_only()?;
                             }
@@ -2199,7 +2221,7 @@ where
                             let target_owned = target_path.clone();
                             let backup_owned = backup_session_dir.clone();
                             let rel_buf = rel_path_buf.clone();
-                            let existing_backups = state.sidecar.backups.clone();
+                            let existing_backup = state.existing_backup(&target_path);
                             let backup_rec = tokio::task::spawn_blocking(move || {
                                 verify_and_prepare_backup(
                                     &part_owned,
@@ -2207,7 +2229,7 @@ where
                                     &backup_owned,
                                     &rel_buf,
                                     expected_blake3,
-                                    &existing_backups,
+                                    existing_backup,
                                 )
                             })
                             .await
@@ -2220,7 +2242,7 @@ where
                                 }
                             };
                             let was_overwrite = !backup_rec.created_new;
-                            record_backup(&mut state.sidecar.backups, backup_rec);
+                            state.record_backup(backup_rec);
                             if was_overwrite {
                                 state.flush_sidecar_only()?;
                             }
@@ -2391,7 +2413,7 @@ where
                                 let target_owned = target_path.clone();
                                 let backup_owned = backup_session_dir.clone();
                                 let rel_buf = rel_path_buf.clone();
-                                let existing_backups = state.sidecar.backups.clone();
+                                let existing_backup = state.existing_backup(&target_path);
                                 let backup_rec = tokio::task::spawn_blocking(move || {
                                     verify_and_prepare_backup(
                                         &part_owned,
@@ -2399,7 +2421,7 @@ where
                                         &backup_owned,
                                         &rel_buf,
                                         expected_blake3,
-                                        &existing_backups,
+                                        existing_backup,
                                     )
                                 })
                                 .await
@@ -2412,7 +2434,7 @@ where
                                     }
                                 };
                                 was_overwrite = !backup_rec.created_new;
-                                record_backup(&mut state.sidecar.backups, backup_rec);
+                                state.record_backup(backup_rec);
                                 if was_overwrite {
                                     state.flush_sidecar_only()?;
                                 }
