@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
@@ -341,7 +341,8 @@ pub fn validate_target_path(home_dir: &Path, rel_path: &Path) -> Result<PathBuf,
         return Err(SafetyError::NulByteInPath);
     }
 
-    let mut parts: Vec<&OsStr> = Vec::new();
+    let mut clean_rel = PathBuf::new();
+    let mut has_normal = false;
     for comp in rel_path.components() {
         match comp {
             Component::Prefix(_) | Component::RootDir => {
@@ -351,10 +352,13 @@ pub fn validate_target_path(home_dir: &Path, rel_path: &Path) -> Result<PathBuf,
                 return Err(SafetyError::PathTraversal(rel_path.to_path_buf()));
             }
             Component::CurDir => {}
-            Component::Normal(part) => parts.push(part),
+            Component::Normal(part) => {
+                clean_rel.push(part);
+                has_normal = true;
+            }
         }
     }
-    if parts.is_empty() {
+    if !has_normal {
         return Err(SafetyError::EmptyPath);
     }
 
@@ -363,159 +367,141 @@ pub fn validate_target_path(home_dir: &Path, rel_path: &Path) -> Result<PathBuf,
         source,
     })?;
 
-    walk_and_resolve_parts(&canonical_home, &parts, &canonical_home, 0, true)
-}
-
-fn walk_and_resolve_parts(
-    start: &Path,
-    parts: &[&OsStr],
-    canonical_home: &Path,
-    depth: u8,
-    enforce_every_step: bool,
-) -> Result<PathBuf, SafetyError> {
-    let mut current = start.to_path_buf();
-    for (idx, part) in parts.iter().enumerate() {
-        let candidate = current.join(part);
-        match fs::symlink_metadata(&candidate) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                for rem in &parts[idx..] {
-                    current.push(rem);
-                }
-                return Ok(current);
-            }
-            Err(source) => {
-                return Err(SafetyError::Io {
-                    path: candidate,
-                    source,
-                });
-            }
-            Ok(meta) if meta.file_type().is_symlink() => {
-                current = verify_symlink_within_home(&candidate, canonical_home, depth)?;
-            }
-            Ok(_) => {
-                let resolved = fs::canonicalize(&candidate).map_err(|source| SafetyError::Io {
-                    path: candidate.clone(),
-                    source,
-                })?;
-                if enforce_every_step && !resolved.starts_with(canonical_home) {
-                    return Err(SafetyError::SymlinkEscape {
-                        home: canonical_home.to_path_buf(),
-                        resolved,
-                    });
-                }
-                current = resolved;
-            }
-        }
+    let (resolved, _) = resolve_posix(&canonical_home, &clean_rel, &canonical_home, 0)?;
+    if !resolved.starts_with(&canonical_home) {
+        return Err(SafetyError::SymlinkEscape {
+            home: canonical_home,
+            resolved,
+        });
     }
-
-    Ok(current)
+    Ok(resolved)
 }
 
 fn verify_symlink_within_home(
     link_path: &Path,
     canonical_home: &Path,
-    depth: u8,
 ) -> Result<PathBuf, SafetyError> {
-    if depth >= MAX_SYMLINK_DEPTH {
-        return Err(SafetyError::Io {
-            path: link_path.to_path_buf(),
-            source: std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "too many levels of symbolic links",
-            ),
-        });
-    }
-
-    match fs::canonicalize(link_path) {
-        Ok(resolved) => {
-            if resolved.starts_with(canonical_home) {
-                Ok(resolved)
-            } else {
-                Err(SafetyError::SymlinkEscape {
-                    home: canonical_home.to_path_buf(),
-                    resolved,
-                })
-            }
-        }
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(SafetyError::Io {
-            path: link_path.to_path_buf(),
-            source: e,
-        }),
-        Err(_) => {
-            // Dangling symlink: resolve target lexically and verify its deepest existing ancestor.
-            let target = fs::read_link(link_path).map_err(|source| SafetyError::Io {
-                path: link_path.to_path_buf(),
-                source,
-            })?;
-            if target.as_os_str().as_bytes().contains(&0) {
-                return Err(SafetyError::NulByteInPath);
-            }
-            let base = if target.is_absolute() {
-                target
-            } else {
-                link_path.parent().unwrap_or(canonical_home).join(&target)
-            };
-            let lexical = normalize_lexical(&base);
-            let resolved = resolve_deepest_existing(&lexical, canonical_home, depth + 1)?;
-            if resolved.starts_with(canonical_home) {
-                Ok(resolved)
-            } else {
-                Err(SafetyError::SymlinkEscape {
-                    home: canonical_home.to_path_buf(),
-                    resolved,
-                })
-            }
-        }
-    }
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut stack: Vec<OsString> = Vec::new();
-    let mut has_root = false;
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => has_root = true,
-            Component::Prefix(p) => stack.push(p.as_os_str().to_os_string()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                stack.pop();
-            }
-            Component::Normal(p) => stack.push(p.to_os_string()),
-        }
-    }
-    let mut out = if has_root {
-        PathBuf::from("/")
-    } else {
-        PathBuf::new()
+    let parent = link_path.parent().unwrap_or(canonical_home);
+    let Some(name) = link_path.file_name() else {
+        return Err(SafetyError::EmptyPath);
     };
-    for part in stack {
-        out.push(part);
+    let (resolved, _) = resolve_posix(parent, Path::new(name), canonical_home, 0)?;
+    if resolved.starts_with(canonical_home) {
+        Ok(resolved)
+    } else {
+        Err(SafetyError::SymlinkEscape {
+            home: canonical_home.to_path_buf(),
+            resolved,
+        })
     }
-    out
 }
 
-fn resolve_deepest_existing(
-    lexical: &Path,
+/// Resolves `path` from `base_dir` left-to-right following POSIX symlink and `..` rules,
+/// dereferencing every existing symlink component before applying subsequent `..` segments
+/// and rejecting `..` after any nonexistent component.
+fn resolve_posix(
+    base_dir: &Path,
+    path: &Path,
     canonical_home: &Path,
     depth: u8,
-) -> Result<PathBuf, SafetyError> {
-    let start = if lexical.has_root() {
-        Path::new("/")
-    } else {
-        canonical_home
-    };
+) -> Result<(PathBuf, bool), SafetyError> {
+    let mut current = base_dir.to_path_buf();
+    let mut in_nonexistent_tail = false;
 
-    let parts: Vec<&OsStr> = lexical
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(p) => Some(p),
-            _ => None,
-        })
-        .collect();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {
+                current = PathBuf::from("/");
+                in_nonexistent_tail = false;
+            }
+            Component::Prefix(p) => {
+                current = PathBuf::from(p.as_os_str());
+                in_nonexistent_tail = false;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if in_nonexistent_tail {
+                    return Err(SafetyError::PathTraversal(path.to_path_buf()));
+                }
+                let meta = fs::symlink_metadata(&current).map_err(|source| SafetyError::Io {
+                    path: current.clone(),
+                    source,
+                })?;
+                if !meta.is_dir() {
+                    return Err(SafetyError::Io {
+                        path: current.clone(),
+                        source: std::io::Error::new(
+                            ErrorKind::NotADirectory,
+                            "cannot traverse `..` through non-directory",
+                        ),
+                    });
+                }
+                current.pop();
+            }
+            Component::Normal(part) => {
+                if in_nonexistent_tail {
+                    current.push(part);
+                    continue;
+                }
+                let candidate = current.join(part);
+                match fs::symlink_metadata(&candidate) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        current = candidate;
+                        in_nonexistent_tail = true;
+                    }
+                    Err(source) => {
+                        return Err(SafetyError::Io {
+                            path: candidate,
+                            source,
+                        });
+                    }
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if depth >= MAX_SYMLINK_DEPTH {
+                            return Err(SafetyError::Io {
+                                path: candidate,
+                                source: std::io::Error::new(
+                                    ErrorKind::InvalidInput,
+                                    "too many levels of symbolic links",
+                                ),
+                            });
+                        }
+                        let target =
+                            fs::read_link(&candidate).map_err(|source| SafetyError::Io {
+                                path: candidate.clone(),
+                                source,
+                            })?;
+                        if target.as_os_str().as_bytes().contains(&0) {
+                            return Err(SafetyError::NulByteInPath);
+                        }
+                        let (resolved_target, target_nonexistent) =
+                            resolve_posix(&current, &target, canonical_home, depth + 1)?;
+                        // Reject symlinks inside `$HOME` that escape `$HOME`, while allowing
+                        // system prefix symlinks above `$HOME` (e.g. `/home -> /var/home`)
+                        // whose full resolved target still lands inside `canonical_home`.
+                        if candidate.starts_with(canonical_home)
+                            && !resolved_target.starts_with(canonical_home)
+                        {
+                            return Err(SafetyError::SymlinkEscape {
+                                home: canonical_home.to_path_buf(),
+                                resolved: resolved_target,
+                            });
+                        }
+                        current = resolved_target;
+                        in_nonexistent_tail = target_nonexistent;
+                    }
+                    Ok(_) => {
+                        current =
+                            fs::canonicalize(&candidate).map_err(|source| SafetyError::Io {
+                                path: candidate,
+                                source,
+                            })?;
+                    }
+                }
+            }
+        }
+    }
 
-    // Intermediate system prefixes above `canonical_home` (e.g., `/tmp`) are outside `canonical_home`
-    // until the full target is resolved, so the caller verifies containment on the final path.
-    walk_and_resolve_parts(start, &parts, canonical_home, depth, false)
+    Ok((current, in_nonexistent_tail))
 }
 
 /// Dynamically scans `$HOME` for all non-empty visible user directories and recognized dotfiles,
@@ -598,7 +584,7 @@ pub fn scan_home_directories(home_dir: &Path) -> Result<Vec<HomeEntry>, SafetyEr
         };
 
         let (resolved_path, meta) = if sym_meta.file_type().is_symlink() {
-            let Ok(resolved) = verify_symlink_within_home(&full_path, &canonical_home, 0) else {
+            let Ok(resolved) = verify_symlink_within_home(&full_path, &canonical_home) else {
                 continue;
             };
             let Ok(target_meta) = fs::metadata(&resolved) else {
@@ -711,7 +697,7 @@ fn measure_dir(
         };
 
         if child_meta.file_type().is_symlink() {
-            if verify_symlink_within_home(&child_path, canonical_home, 0).is_ok() {
+            if verify_symlink_within_home(&child_path, canonical_home).is_ok() {
                 total_bytes = total_bytes.saturating_add(child_meta.len());
                 has_content = true;
             }

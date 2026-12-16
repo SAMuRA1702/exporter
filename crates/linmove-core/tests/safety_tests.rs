@@ -177,6 +177,84 @@ fn review_focus_rejects_path_traversal_and_symlink_escape() {
 }
 
 #[test]
+fn regression_rejects_dangling_symlink_parent_traversal_after_symlink_or_nonexistent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let outside_xy = tmp.path().join("outside/x/y");
+    let outside_home = tmp.path().join("outside/home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&outside_xy).unwrap();
+    std::fs::create_dir_all(&outside_home).unwrap();
+
+    // `home/escape` points outside `$HOME` to `outside/x/y`.
+    std::os::unix::fs::symlink(&outside_xy, home.join("escape")).unwrap();
+    // Critical #1 counterexample: POSIX resolves `escape` first (`outside/x/y`), then `../..`
+    // lands at `outside`, so `outside/home/pwn` is outside `$HOME`.
+    std::os::unix::fs::symlink("escape/../../home/pwn", home.join("dangling_escape_dotdot"))
+        .unwrap();
+    // Climbing out through an escaping symlink and back via `..` must also be rejected.
+    std::os::unix::fs::symlink(
+        "escape/../../../home/pwn",
+        home.join("dangling_escape_roundtrip"),
+    )
+    .unwrap();
+    // `..` after a nonexistent component cannot traverse in POSIX and must be rejected.
+    std::os::unix::fs::symlink(
+        "missing_dir/../inside.txt",
+        home.join("dangling_missing_up"),
+    )
+    .unwrap();
+
+    assert!(validate_target_path(&home, Path::new("dangling_escape_dotdot")).is_err());
+    assert!(validate_target_path(&home, Path::new("dangling_escape_roundtrip")).is_err());
+    assert!(validate_target_path(&home, Path::new("dangling_missing_up")).is_err());
+}
+
+#[test]
+fn regression_allows_dangling_symlink_via_system_home_alias_like_silverblue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let var_home = tmp.path().join("var/home");
+    let var_alice = var_home.join("alice");
+    let var_bob = var_home.join("bob");
+    std::fs::create_dir_all(&var_alice).unwrap();
+    std::fs::create_dir_all(&var_bob).unwrap();
+    std::fs::write(var_alice.join("real.txt"), b"ok").unwrap();
+
+    // Simulate `/home -> /var/home` system symlink above `$HOME`.
+    let alias_home = tmp.path().join("home");
+    std::os::unix::fs::symlink(&var_home, &alias_home).unwrap();
+
+    let alice_via_alias = alias_home.join("alice");
+    std::os::unix::fs::symlink(
+        alice_via_alias.join("sub/missing.txt"),
+        var_alice.join("dangling_abs"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        alice_via_alias.join("real.txt"),
+        var_alice.join("existing_abs"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        alias_home.join("bob/secret.txt"),
+        var_alice.join("escape_sibling"),
+    )
+    .unwrap();
+
+    let canonical_alice = std::fs::canonicalize(&var_alice).unwrap();
+    let resolved_dangling =
+        validate_target_path(&alice_via_alias, Path::new("dangling_abs")).unwrap();
+    assert!(resolved_dangling.starts_with(&canonical_alice));
+    assert!(resolved_dangling.ends_with("sub/missing.txt"));
+
+    let resolved_existing =
+        validate_target_path(&alice_via_alias, Path::new("existing_abs")).unwrap();
+    assert!(resolved_existing.starts_with(&canonical_alice));
+
+    assert!(validate_target_path(&alice_via_alias, Path::new("escape_sibling")).is_err());
+}
+
+#[test]
 fn review_focus_free_space_includes_backup_overhead_and_min_2gib_reserve() {
     let gib = 1024 * 1024 * 1024u64;
     // 10 GiB selected + 2 GiB min reserve = 12 GiB; add 3 GiB backup -> needs 15 GiB
