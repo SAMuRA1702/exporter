@@ -4,5 +4,6 @@ pub mod crypto;
 pub mod discovery;
 pub mod framing;
 pub mod model;
+pub mod os_adapter;
 pub mod safety;
 pub mod transfer;

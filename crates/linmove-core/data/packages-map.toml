@@ -1,0 +1,501 @@
+# Curated cross-distro package mappings across Debian/Ubuntu (apt), Fedora (dnf), and Arch (pacman).
+# The first entry in each distro's list is the preferred install target; all listed names are
+# recognized as equivalent aliases when matching sender packages or checking receiver installation.
+
+[[package]]
+canonical = "build-essential"
+apt = ["build-essential"]
+dnf = ["@development-tools"]
+pacman = ["base-devel"]
+
+[[package]]
+canonical = "gcc"
+apt = ["gcc"]
+dnf = ["gcc"]
+pacman = ["gcc"]
+
+[[package]]
+canonical = "g++"
+apt = ["g++"]
+dnf = ["gcc-c++"]
+pacman = ["gcc"]
+
+[[package]]
+canonical = "clang"
+apt = ["clang"]
+dnf = ["clang"]
+pacman = ["clang"]
+
+[[package]]
+canonical = "llvm"
+apt = ["llvm"]
+dnf = ["llvm"]
+pacman = ["llvm"]
+
+[[package]]
+canonical = "cmake"
+apt = ["cmake"]
+dnf = ["cmake"]
+pacman = ["cmake"]
+
+[[package]]
+canonical = "ninja"
+apt = ["ninja-build"]
+dnf = ["ninja-build"]
+pacman = ["ninja"]
+
+[[package]]
+canonical = "meson"
+apt = ["meson"]
+dnf = ["meson"]
+pacman = ["meson"]
+
+[[package]]
+canonical = "make"
+apt = ["make"]
+dnf = ["make"]
+pacman = ["make"]
+
+[[package]]
+canonical = "pkg-config"
+apt = ["pkg-config", "pkgconf"]
+dnf = ["pkgconf-pkg-config", "pkgconf"]
+pacman = ["pkgconf"]
+
+[[package]]
+canonical = "gdb"
+apt = ["gdb"]
+dnf = ["gdb"]
+pacman = ["gdb"]
+
+[[package]]
+canonical = "lldb"
+apt = ["lldb"]
+dnf = ["lldb"]
+pacman = ["lldb"]
+
+[[package]]
+canonical = "valgrind"
+apt = ["valgrind"]
+dnf = ["valgrind"]
+pacman = ["valgrind"]
+
+[[package]]
+canonical = "python3-pip"
+apt = ["python3-pip"]
+dnf = ["python3-pip"]
+pacman = ["python-pip"]
+
+[[package]]
+canonical = "python3-venv"
+apt = ["python3-venv"]
+dnf = ["python3"]
+pacman = ["python"]
+
+[[package]]
+canonical = "nodejs"
+apt = ["nodejs"]
+dnf = ["nodejs"]
+pacman = ["nodejs"]
+
+[[package]]
+canonical = "npm"
+apt = ["npm"]
+dnf = ["npm"]
+pacman = ["npm"]
+
+[[package]]
+canonical = "golang"
+apt = ["golang", "golang-go"]
+dnf = ["golang"]
+pacman = ["go"]
+
+[[package]]
+canonical = "rustc"
+apt = ["rustc"]
+dnf = ["rust"]
+pacman = ["rust"]
+
+[[package]]
+canonical = "cargo"
+apt = ["cargo"]
+dnf = ["cargo"]
+pacman = ["rust"]
+
+[[package]]
+canonical = "git"
+apt = ["git"]
+dnf = ["git"]
+pacman = ["git"]
+
+[[package]]
+canonical = "git-lfs"
+apt = ["git-lfs"]
+dnf = ["git-lfs"]
+pacman = ["git-lfs"]
+
+[[package]]
+canonical = "gh"
+apt = ["gh"]
+dnf = ["gh"]
+pacman = ["github-cli"]
+
+[[package]]
+canonical = "ripgrep"
+apt = ["ripgrep"]
+dnf = ["ripgrep"]
+pacman = ["ripgrep"]
+
+[[package]]
+canonical = "fd"
+apt = ["fd-find"]
+dnf = ["fd-find"]
+pacman = ["fd"]
+
+[[package]]
+canonical = "bat"
+apt = ["bat", "batcat"]
+dnf = ["bat"]
+pacman = ["bat"]
+
+[[package]]
+canonical = "fzf"
+apt = ["fzf"]
+dnf = ["fzf"]
+pacman = ["fzf"]
+
+[[package]]
+canonical = "jq"
+apt = ["jq"]
+dnf = ["jq"]
+pacman = ["jq"]
+
+[[package]]
+canonical = "neovim"
+apt = ["neovim"]
+dnf = ["neovim"]
+pacman = ["neovim"]
+
+[[package]]
+canonical = "vim"
+apt = ["vim"]
+dnf = ["vim-enhanced", "vim"]
+pacman = ["vim"]
+
+[[package]]
+canonical = "tmux"
+apt = ["tmux"]
+dnf = ["tmux"]
+pacman = ["tmux"]
+
+[[package]]
+canonical = "zsh"
+apt = ["zsh"]
+dnf = ["zsh"]
+pacman = ["zsh"]
+
+[[package]]
+canonical = "fish"
+apt = ["fish"]
+dnf = ["fish"]
+pacman = ["fish"]
+
+[[package]]
+canonical = "curl"
+apt = ["curl"]
+dnf = ["curl"]
+pacman = ["curl"]
+
+[[package]]
+canonical = "wget"
+apt = ["wget"]
+dnf = ["wget", "wget2"]
+pacman = ["wget"]
+
+[[package]]
+canonical = "htop"
+apt = ["htop"]
+dnf = ["htop"]
+pacman = ["htop"]
+
+[[package]]
+canonical = "btop"
+apt = ["btop"]
+dnf = ["btop"]
+pacman = ["btop"]
+
+[[package]]
+canonical = "tree"
+apt = ["tree"]
+dnf = ["tree"]
+pacman = ["tree"]
+
+[[package]]
+canonical = "stow"
+apt = ["stow"]
+dnf = ["stow"]
+pacman = ["stow"]
+
+[[package]]
+canonical = "rsync"
+apt = ["rsync"]
+dnf = ["rsync"]
+pacman = ["rsync"]
+
+[[package]]
+canonical = "rclone"
+apt = ["rclone"]
+dnf = ["rclone"]
+pacman = ["rclone"]
+
+[[package]]
+canonical = "openssh-client"
+apt = ["openssh-client"]
+dnf = ["openssh-clients"]
+pacman = ["openssh"]
+
+[[package]]
+canonical = "gnupg"
+apt = ["gnupg", "gnupg2"]
+dnf = ["gnupg2"]
+pacman = ["gnupg"]
+
+[[package]]
+canonical = "sqlite3"
+apt = ["sqlite3"]
+dnf = ["sqlite"]
+pacman = ["sqlite"]
+
+[[package]]
+canonical = "nmap"
+apt = ["nmap"]
+dnf = ["nmap"]
+pacman = ["nmap"]
+
+[[package]]
+canonical = "wireshark"
+apt = ["wireshark"]
+dnf = ["wireshark"]
+pacman = ["wireshark-qt"]
+
+[[package]]
+canonical = "fastfetch"
+apt = ["fastfetch"]
+dnf = ["fastfetch"]
+pacman = ["fastfetch"]
+
+[[package]]
+canonical = "p7zip"
+apt = ["p7zip-full", "p7zip", "7zip"]
+dnf = ["p7zip", "p7zip-plugins", "7zip"]
+pacman = ["p7zip", "7zip"]
+
+[[package]]
+canonical = "unzip"
+apt = ["unzip"]
+dnf = ["unzip"]
+pacman = ["unzip"]
+
+[[package]]
+canonical = "zip"
+apt = ["zip"]
+dnf = ["zip"]
+pacman = ["zip"]
+
+[[package]]
+canonical = "unrar"
+apt = ["unrar", "unrar-free"]
+dnf = ["unrar"]
+pacman = ["unrar"]
+
+[[package]]
+canonical = "zstd"
+apt = ["zstd"]
+dnf = ["zstd"]
+pacman = ["zstd"]
+
+[[package]]
+canonical = "docker"
+apt = ["docker.io", "docker-ce"]
+dnf = ["docker", "moby-engine", "docker-ce"]
+pacman = ["docker"]
+
+[[package]]
+canonical = "docker-compose"
+apt = ["docker-compose-v2", "docker-compose-plugin", "docker-compose"]
+dnf = ["docker-compose-plugin", "docker-compose"]
+pacman = ["docker-compose"]
+
+[[package]]
+canonical = "podman"
+apt = ["podman"]
+dnf = ["podman"]
+pacman = ["podman"]
+
+[[package]]
+canonical = "qemu"
+apt = ["qemu-system-x86", "qemu-system"]
+dnf = ["qemu-kvm", "qemu-system-x86"]
+pacman = ["qemu-full", "qemu-desktop"]
+
+[[package]]
+canonical = "virt-manager"
+apt = ["virt-manager"]
+dnf = ["virt-manager"]
+pacman = ["virt-manager"]
+
+[[package]]
+canonical = "ffmpeg"
+apt = ["ffmpeg"]
+dnf = ["ffmpeg", "ffmpeg-free"]
+pacman = ["ffmpeg"]
+
+[[package]]
+canonical = "vlc"
+apt = ["vlc"]
+dnf = ["vlc"]
+pacman = ["vlc"]
+
+[[package]]
+canonical = "mpv"
+apt = ["mpv"]
+dnf = ["mpv"]
+pacman = ["mpv"]
+
+[[package]]
+canonical = "obs-studio"
+apt = ["obs-studio"]
+dnf = ["obs-studio"]
+pacman = ["obs-studio"]
+
+[[package]]
+canonical = "gimp"
+apt = ["gimp"]
+dnf = ["gimp"]
+pacman = ["gimp"]
+
+[[package]]
+canonical = "inkscape"
+apt = ["inkscape"]
+dnf = ["inkscape"]
+pacman = ["inkscape"]
+
+[[package]]
+canonical = "krita"
+apt = ["krita"]
+dnf = ["krita"]
+pacman = ["krita"]
+
+[[package]]
+canonical = "blender"
+apt = ["blender"]
+dnf = ["blender"]
+pacman = ["blender"]
+
+[[package]]
+canonical = "audacity"
+apt = ["audacity"]
+dnf = ["audacity"]
+pacman = ["audacity"]
+
+[[package]]
+canonical = "imagemagick"
+apt = ["imagemagick"]
+dnf = ["ImageMagick"]
+pacman = ["imagemagick"]
+
+[[package]]
+canonical = "libreoffice"
+apt = ["libreoffice"]
+dnf = ["libreoffice"]
+pacman = ["libreoffice-fresh", "libreoffice-still"]
+
+[[package]]
+canonical = "kvantum"
+apt = ["qt5-style-kvantum", "qt6-style-kvantum"]
+dnf = ["kvantum"]
+pacman = ["kvantum"]
+
+[[package]]
+canonical = "libfuse2"
+apt = ["libfuse2t64", "libfuse2"]
+dnf = ["fuse-libs"]
+pacman = ["fuse2"]
+
+[[package]]
+canonical = "fuse3"
+apt = ["fuse3"]
+dnf = ["fuse3"]
+pacman = ["fuse3"]
+
+[[package]]
+canonical = "gparted"
+apt = ["gparted"]
+dnf = ["gparted"]
+pacman = ["gparted"]
+
+[[package]]
+canonical = "keepassxc"
+apt = ["keepassxc"]
+dnf = ["keepassxc"]
+pacman = ["keepassxc"]
+
+[[package]]
+canonical = "thunderbird"
+apt = ["thunderbird"]
+dnf = ["thunderbird"]
+pacman = ["thunderbird"]
+
+[[package]]
+canonical = "firefox"
+apt = ["firefox", "firefox-esr"]
+dnf = ["firefox"]
+pacman = ["firefox"]
+
+[[package]]
+canonical = "flameshot"
+apt = ["flameshot"]
+dnf = ["flameshot"]
+pacman = ["flameshot"]
+
+[[package]]
+canonical = "wl-clipboard"
+apt = ["wl-clipboard"]
+dnf = ["wl-clipboard"]
+pacman = ["wl-clipboard"]
+
+[[package]]
+canonical = "xclip"
+apt = ["xclip"]
+dnf = ["xclip"]
+pacman = ["xclip"]
+
+[[package]]
+canonical = "gamemode"
+apt = ["gamemode"]
+dnf = ["gamemode"]
+pacman = ["gamemode"]
+
+[[package]]
+canonical = "steam"
+apt = ["steam", "steam-installer"]
+dnf = ["steam"]
+pacman = ["steam"]
+
+[[package]]
+canonical = "lutris"
+apt = ["lutris"]
+dnf = ["lutris"]
+pacman = ["lutris"]
+
+[[package]]
+canonical = "wine"
+apt = ["wine", "winehq-stable"]
+dnf = ["wine"]
+pacman = ["wine"]
+
+[[package]]
+canonical = "mangohud"
+apt = ["mangohud"]
+dnf = ["mangohud"]
+pacman = ["mangohud"]
