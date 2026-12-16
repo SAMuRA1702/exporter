@@ -390,6 +390,335 @@ fn ephemeral_certs_are_unique_p256_certs() {
 }
 
 #[test]
+fn pin_gate_debug_redacts_plaintext_pin() {
+    let gate = PinGate::new(Duration::from_secs(300));
+    let debug_out = format!("{gate:?}");
+    assert!(
+        !debug_out.contains(gate.current_pin()),
+        "Debug output must not expose plaintext PIN: {debug_out}"
+    );
+    assert!(
+        debug_out.contains("[REDACTED]"),
+        "Debug output must show [REDACTED]: {debug_out}"
+    );
+}
+
+async fn connect_raw_tls13_client(addr: SocketAddr) -> tokio_rustls::client::TlsStream<TcpStream> {
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{
+        CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
+    };
+    use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+    use tokio_rustls::TlsConnector;
+
+    #[derive(Debug)]
+    struct AcceptAnyServer;
+    impl ServerCertVerifier for AcceptAnyServer {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _m: &[u8],
+            _c: &CertificateDer<'_>,
+            _d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            unreachable!()
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            #[allow(deprecated)]
+            let p = rustls::crypto::ring::default_provider();
+            rustls::crypto::verify_tls13_signature(m, c, d, &p.signature_verification_algorithms)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            #[allow(deprecated)]
+            let p = rustls::crypto::ring::default_provider();
+            p.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    let (cli_cert, _) = generate_ephemeral_cert().unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cli_cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServer))
+        .with_client_auth_cert(
+            vec![cli_cert.cert.into()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cli_cert.key_pair.serialize_der())),
+        )
+        .unwrap();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    TlsConnector::from(Arc::new(cli_cfg))
+        .connect(ServerName::try_from("linmove.local").unwrap(), tcp)
+        .await
+        .unwrap()
+}
+
+fn encode_spake_a_frame(payload: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(3 + payload.len());
+    msg.push(0x01);
+    msg.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    msg.extend_from_slice(payload);
+    msg
+}
+
+#[tokio::test]
+async fn stalling_client_does_not_block_pin_gate_or_valid_sender() {
+    use spake2::{Ed25519Group, Identity, Password, Spake2};
+
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let addr = listener.local_addr().unwrap();
+    let pin_gate = Arc::new(Mutex::new(PinGate::new(Duration::from_secs(300))));
+    let valid_pin = pin_gate.lock().await.current_pin().to_string();
+
+    // 1. Spawn receiver for stalling attacker
+    let gate_stall = Arc::clone(&pin_gate);
+    let listener_stall = Arc::clone(&listener);
+    let stall_receiver = tokio::spawn(async move {
+        let (stream, _) = listener_stall.accept().await.unwrap();
+        pair_as_receiver(stream, gate_stall).await
+    });
+
+    // Stalling client connects over mTLS 1.3, sends MSG_SPAKE_A, reads MSG_SPAKE_B, then hangs
+    let mut tls_stall = connect_raw_tls13_client(addr).await;
+    let (_, outbound_a) = Spake2::<Ed25519Group>::start_a(
+        &Password::new(b"000000"),
+        &Identity::new(b"a"),
+        &Identity::new(b"b"),
+    );
+    tls_stall
+        .write_all(&encode_spake_a_frame(&outbound_a))
+        .await
+        .unwrap();
+    tls_stall.flush().await.unwrap();
+
+    // Read MSG_SPAKE_B so we know receiver is now actively blocked waiting for MSG_CONFIRM_A
+    let tag_b = tls_stall.read_u8().await.unwrap();
+    assert_eq!(tag_b, 0x02);
+    let len_b = tls_stall.read_u16().await.unwrap() as usize;
+    let mut buf_b = vec![0u8; len_b];
+    tls_stall.read_exact(&mut buf_b).await.unwrap();
+
+    // Verify PinGate mutex is NOT held across network I/O and in_flight == 1
+    {
+        let guard = pin_gate
+            .try_lock()
+            .expect("PinGate mutex must not be held during network I/O");
+        assert_eq!(guard.in_flight_attempts(), 1);
+    }
+
+    // 2. Concurrent legitimate sender with valid PIN succeeds promptly despite stalling client
+    let gate_valid = Arc::clone(&pin_gate);
+    let listener_valid = Arc::clone(&listener);
+    let valid_receiver = tokio::spawn(async move {
+        let (stream, _) = listener_valid.accept().await.unwrap();
+        pair_as_receiver(stream, gate_valid).await
+    });
+    let valid_tcp = TcpStream::connect(addr).await.unwrap();
+    let (sender_res, receiver_res) = tokio::time::timeout(Duration::from_secs(2), async {
+        let s = pair_as_sender(valid_tcp, &valid_pin).await;
+        let r = valid_receiver.await.unwrap();
+        (s, r)
+    })
+    .await
+    .expect("legitimate sender must not be blocked by stalling client");
+    assert_eq!(
+        sender_res.unwrap().session_id_seed(),
+        receiver_res.unwrap().session_id_seed()
+    );
+
+    // 3. Dropping the stalling client releases in_flight and counts a failed attempt
+    drop(tls_stall);
+    let stall_res = tokio::time::timeout(Duration::from_secs(2), stall_receiver)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stall_res.is_err());
+    let guard = pin_gate.lock().await;
+    assert_eq!(guard.in_flight_attempts(), 0);
+    assert_eq!(guard.remaining_attempts(), 4);
+}
+
+#[tokio::test]
+async fn concurrent_in_flight_cap_enforces_max_five_attempts() {
+    use spake2::{Ed25519Group, Identity, Password, Spake2};
+
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let addr = listener.local_addr().unwrap();
+    let pin_gate = Arc::new(Mutex::new(PinGate::new(Duration::from_secs(300))));
+    let valid_pin = pin_gate.lock().await.current_pin().to_string();
+
+    let mut receivers = Vec::new();
+    let mut stalled_clients = Vec::new();
+
+    for _ in 0..5 {
+        let gate_clone = Arc::clone(&pin_gate);
+        let listener_clone = Arc::clone(&listener);
+        receivers.push(tokio::spawn(async move {
+            let (stream, _) = listener_clone.accept().await.unwrap();
+            pair_as_receiver(stream, gate_clone).await
+        }));
+
+        let mut tls = connect_raw_tls13_client(addr).await;
+        let (_, outbound_a) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(b"000000"),
+            &Identity::new(b"a"),
+            &Identity::new(b"b"),
+        );
+        tls.write_all(&encode_spake_a_frame(&outbound_a))
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        assert_eq!(tls.read_u8().await.unwrap(), 0x02);
+        let len_b = tls.read_u16().await.unwrap() as usize;
+        let mut buf_b = vec![0u8; len_b];
+        tls.read_exact(&mut buf_b).await.unwrap();
+        stalled_clients.push(tls);
+    }
+
+    assert_eq!(pin_gate.lock().await.in_flight_attempts(), 5);
+
+    // 6th concurrent attempt is rejected immediately as RateLimited even with valid PIN
+    let gate_6 = Arc::clone(&pin_gate);
+    let listener_6 = Arc::clone(&listener);
+    let recv_6 = tokio::spawn(async move {
+        let (stream, _) = listener_6.accept().await.unwrap();
+        pair_as_receiver(stream, gate_6).await
+    });
+    let tcp_6 = TcpStream::connect(addr).await.unwrap();
+    let send_6_res = pair_as_sender(tcp_6, &valid_pin).await;
+    let recv_6_res = recv_6.await.unwrap();
+    assert!(matches!(send_6_res, Err(CryptoError::RateLimited)));
+    assert!(matches!(recv_6_res, Err(CryptoError::RateLimited)));
+
+    // Dropping the 5 stalled attempts settles 5 failures and rotates the PIN
+    drop(stalled_clients);
+    for recv in receivers {
+        assert!(recv.await.unwrap().is_err());
+    }
+    let guard = pin_gate.lock().await;
+    assert_eq!(guard.in_flight_attempts(), 0);
+    assert_eq!(guard.remaining_attempts(), 5);
+    assert_ne!(guard.current_pin(), valid_pin);
+}
+
+#[tokio::test]
+async fn aborted_receiver_handshake_releases_in_flight_slot_and_counts_failure() {
+    use spake2::{Ed25519Group, Identity, Password, Spake2};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pin_gate = Arc::new(Mutex::new(PinGate::new(Duration::from_secs(300))));
+
+    let gate_clone = Arc::clone(&pin_gate);
+    let receiver_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        pair_as_receiver(stream, gate_clone).await
+    });
+
+    let mut tls = connect_raw_tls13_client(addr).await;
+    let (_, outbound_a) = Spake2::<Ed25519Group>::start_a(
+        &Password::new(b"000000"),
+        &Identity::new(b"a"),
+        &Identity::new(b"b"),
+    );
+    tls.write_all(&encode_spake_a_frame(&outbound_a))
+        .await
+        .unwrap();
+    tls.flush().await.unwrap();
+
+    let tag_b = tls.read_u8().await.unwrap();
+    assert_eq!(tag_b, 0x02);
+
+    // Abort receiver task mid-handshake and confirm RAII AttemptGuard releases slot + records failure
+    receiver_task.abort();
+    let _ = receiver_task.await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let guard = pin_gate.lock().await;
+    assert_eq!(guard.in_flight_attempts(), 0);
+    assert_eq!(guard.remaining_attempts(), 4);
+}
+
+#[tokio::test]
+async fn malformed_spake_a_is_rejected_before_sending_spake_b() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pin_gate = Arc::new(Mutex::new(PinGate::new(Duration::from_secs(300))));
+
+    let gate_clone = Arc::clone(&pin_gate);
+    let receiver_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        pair_as_receiver(stream, gate_clone).await
+    });
+
+    let mut tls = connect_raw_tls13_client(addr).await;
+
+    // Send malformed 4-byte MSG_SPAKE_A
+    tls.write_all(&encode_spake_a_frame(&[0xde, 0xad, 0xbe, 0xef]))
+        .await
+        .unwrap();
+    tls.flush().await.unwrap();
+
+    // Receiver must reject immediately with MSG_ERR (0xFF), never MSG_SPAKE_B (0x02)
+    let reply_tag = tls.read_u8().await.unwrap();
+    assert_eq!(reply_tag, 0xFF);
+    assert!(receiver_task.await.unwrap().is_err());
+    assert_eq!(pin_gate.lock().await.remaining_attempts(), 4);
+}
+
+#[test]
+fn ufw_missing_from_path_with_enabled_conf_returns_unknown_not_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_conf = tmp.path().join("missing-ufw.conf");
+    assert_eq!(
+        detect_ufw_status_from(&["/nonexistent/bin/ufw"], &missing_conf),
+        FirewallStatus::Open
+    );
+
+    let enabled_conf = tmp.path().join("ufw-enabled.conf");
+    std::fs::write(
+        &enabled_conf,
+        "# /etc/ufw/ufw.conf\nENABLED=yes\nLOGLEVEL=low\n",
+    )
+    .unwrap();
+    assert_eq!(
+        detect_ufw_status_from(&["/nonexistent/bin/ufw"], &enabled_conf),
+        FirewallStatus::Unknown
+    );
+
+    let disabled_conf = tmp.path().join("ufw-disabled.conf");
+    std::fs::write(&disabled_conf, "ENABLED=no\n").unwrap();
+    assert_eq!(
+        detect_ufw_status_from(&["/nonexistent/bin/ufw"], &disabled_conf),
+        FirewallStatus::Open
+    );
+
+    // Non-standard / unknown content in ufw.conf when binary is inaccessible must stay Unknown
+    let weird_conf = tmp.path().join("ufw-weird.conf");
+    std::fs::write(&weird_conf, "# empty\n").unwrap();
+    assert_eq!(
+        detect_ufw_status_from(&["/nonexistent/bin/ufw"], &weird_conf),
+        FirewallStatus::Unknown
+    );
+}
+
+#[test]
 fn firewall_parsers_detect_blocked_41791_tcp_and_41790_udp() {
     let blocked = parse_firewalld_ports(true, "22/tcp 5353/udp");
     assert_eq!(

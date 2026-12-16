@@ -3,6 +3,7 @@
 
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -713,61 +714,90 @@ pub fn parse_ufw_status(stdout: &str) -> FirewallStatus {
 
 /// Detects host `firewalld` / `ufw` readiness for LinMove ports `41791/tcp` and `41790/udp`.
 pub fn detect_firewall_status() -> FirewallStatus {
-    match Command::new("firewall-cmd")
-        .arg("--state")
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .output()
-    {
-        Ok(out) => {
-            let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if out.status.success() && state == "running" {
-                return match Command::new("firewall-cmd")
-                    .arg("--list-ports")
-                    .env("LC_ALL", "C")
-                    .env("LANG", "C")
-                    .output()
-                {
-                    Ok(ports_out) if ports_out.status.success() => {
-                        let ports_stdout = String::from_utf8_lossy(&ports_out.stdout);
-                        parse_firewalld_ports(true, &ports_stdout)
-                    }
-                    _ => FirewallStatus::Unknown,
-                };
+    for bin in [
+        "firewall-cmd",
+        "/usr/bin/firewall-cmd",
+        "/usr/sbin/firewall-cmd",
+    ] {
+        match Command::new(bin)
+            .arg("--state")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .output()
+        {
+            Ok(out) => {
+                let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if out.status.success() && state == "running" {
+                    return match Command::new(bin)
+                        .arg("--list-ports")
+                        .env("LC_ALL", "C")
+                        .env("LANG", "C")
+                        .output()
+                    {
+                        Ok(ports_out) if ports_out.status.success() => {
+                            let ports_stdout = String::from_utf8_lossy(&ports_out.stdout);
+                            parse_firewalld_ports(true, &ports_stdout)
+                        }
+                        _ => FirewallStatus::Unknown,
+                    };
+                }
+                break;
             }
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return FirewallStatus::Unknown,
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(_) => return FirewallStatus::Unknown,
     }
 
-    match Command::new("ufw")
-        .arg("status")
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .output()
-    {
-        Ok(out) => {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                return parse_ufw_status(&stdout);
+    detect_ufw_status_from(
+        &["ufw", "/usr/sbin/ufw", "/sbin/ufw"],
+        Path::new("/etc/ufw/ufw.conf"),
+    )
+}
+
+/// Probes candidate `ufw` binary paths and falls back to `ufw.conf` when `ufw` is missing or restricted.
+pub fn detect_ufw_status_from(candidates: &[&str], ufw_conf_path: &Path) -> FirewallStatus {
+    let mut saw_non_not_found_err = false;
+    for bin in candidates {
+        match Command::new(bin)
+            .arg("status")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .output()
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    return parse_ufw_status(&stdout);
+                }
+                return ufw_conf_fallback(ufw_conf_path, true);
             }
-            if ufw_conf_disabled().unwrap_or(false) {
-                return FirewallStatus::Open;
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                saw_non_not_found_err = true;
+            }
+        }
+    }
+
+    ufw_conf_fallback(ufw_conf_path, saw_non_not_found_err)
+}
+
+fn ufw_conf_fallback(ufw_conf_path: &Path, binary_present_or_restricted: bool) -> FirewallStatus {
+    match std::fs::read_to_string(ufw_conf_path) {
+        Ok(content) => {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if let Some(val) = trimmed.strip_prefix("ENABLED=") {
+                    if val.trim().eq_ignore_ascii_case("no") {
+                        return FirewallStatus::Open;
+                    }
+                    return FirewallStatus::Unknown;
+                }
             }
             FirewallStatus::Unknown
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => FirewallStatus::Open,
+        Err(err) if err.kind() == ErrorKind::NotFound && !binary_present_or_restricted => {
+            FirewallStatus::Open
+        }
         Err(_) => FirewallStatus::Unknown,
     }
-}
-
-fn ufw_conf_disabled() -> Option<bool> {
-    let content = std::fs::read_to_string("/etc/ufw/ufw.conf").ok()?;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("ENABLED=") {
-            return Some(val.trim().eq_ignore_ascii_case("no"));
-        }
-    }
-    None
 }

@@ -44,6 +44,7 @@ const MSG_ERR: u8 = 0xFF;
 
 const ERR_AUTH_FAILED: u8 = 0x01;
 const ERR_PIN_EXPIRED: u8 = 0x02;
+const ERR_RATE_LIMITED: u8 = 0x03;
 
 /// Outcome returned by [`PinGate::record_failure`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,8 @@ pub enum CryptoError {
     PinExpired,
     #[error("pairing authentication failed ({outcome:?})")]
     AuthenticationFailed { outcome: PinGateOutcome },
+    #[error("too many concurrent pairing attempts in progress")]
+    RateLimited,
     #[error("malformed pairing handshake message: {0}")]
     InvalidHandshakeMessage(String),
     #[error("CSPRNG failure while generating pairing PIN: {0}")]
@@ -82,13 +85,84 @@ pub enum CryptoError {
 }
 
 /// Rate-limited, TTL-enforced 6-digit pairing PIN manager on the Receiver.
-#[derive(Debug)]
 pub struct PinGate {
     pin: Zeroizing<String>,
     ttl: Duration,
     created_at: Instant,
     failed_attempts: u8,
+    in_flight: u8,
     max_attempts: u8,
+    generation: u64,
+}
+
+impl std::fmt::Debug for PinGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinGate")
+            .field("pin", &"[REDACTED]")
+            .field("ttl", &self.ttl)
+            .field("created_at", &self.created_at)
+            .field("failed_attempts", &self.failed_attempts)
+            .field("in_flight", &self.in_flight)
+            .field("max_attempts", &self.max_attempts)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+enum PinReservation {
+    Reserved {
+        pin: Zeroizing<String>,
+        generation: u64,
+    },
+    Expired,
+    RateLimited,
+}
+
+struct AttemptGuard {
+    pin_gate: Arc<Mutex<PinGate>>,
+    generation: u64,
+    settled: bool,
+}
+
+impl AttemptGuard {
+    fn new(pin_gate: Arc<Mutex<PinGate>>, generation: u64) -> Self {
+        Self {
+            pin_gate,
+            generation,
+            settled: false,
+        }
+    }
+
+    async fn settle_success(mut self) -> Result<(), CryptoError> {
+        self.settled = true;
+        let mut gate = self.pin_gate.lock().await;
+        gate.finish_success(self.generation)
+    }
+
+    async fn settle_failure(mut self) -> Option<PinGateOutcome> {
+        self.settled = true;
+        let mut gate = self.pin_gate.lock().await;
+        gate.finish_failure(self.generation)
+    }
+}
+
+impl Drop for AttemptGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let generation = self.generation;
+        if let Ok(mut gate) = self.pin_gate.try_lock() {
+            let _ = gate.finish_failure(generation);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pin_gate = Arc::clone(&self.pin_gate);
+            handle.spawn(async move {
+                let mut gate = pin_gate.lock().await;
+                let _ = gate.finish_failure(generation);
+            });
+        }
+    }
 }
 
 impl PinGate {
@@ -102,7 +176,9 @@ impl PinGate {
             ttl,
             created_at: Instant::now(),
             failed_attempts: 0,
+            in_flight: 0,
             max_attempts: MAX_PIN_ATTEMPTS,
+            generation: 0,
         }
     }
 
@@ -114,6 +190,11 @@ impl PinGate {
     /// Returns the remaining attempts before the current PIN is automatically rotated.
     pub fn remaining_attempts(&self) -> u8 {
         self.max_attempts.saturating_sub(self.failed_attempts)
+    }
+
+    /// Returns the number of pairing attempts currently in flight for the active PIN generation.
+    pub fn in_flight_attempts(&self) -> u8 {
+        self.in_flight
     }
 
     /// Returns `true` if the current PIN has exceeded its configured TTL.
@@ -129,6 +210,8 @@ impl PinGate {
         self.pin = next;
         self.created_at = Instant::now();
         self.failed_attempts = 0;
+        self.in_flight = 0;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Rotates the PIN if its TTL has elapsed; returns `true` when rotation occurred.
@@ -157,8 +240,38 @@ impl PinGate {
         }
     }
 
-    fn reset_failures(&mut self) {
+    fn reserve_attempt(&mut self) -> PinReservation {
+        if self.rotate_if_expired() {
+            return PinReservation::Expired;
+        }
+        if self.failed_attempts.saturating_add(self.in_flight) >= self.max_attempts {
+            return PinReservation::RateLimited;
+        }
+        self.in_flight = self.in_flight.saturating_add(1);
+        PinReservation::Reserved {
+            pin: Zeroizing::new(self.pin.as_str().to_string()),
+            generation: self.generation,
+        }
+    }
+
+    fn finish_success(&mut self, attempt_gen: u64) -> Result<(), CryptoError> {
+        if attempt_gen != self.generation {
+            return Err(CryptoError::PinExpired);
+        }
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if self.rotate_if_expired() {
+            return Err(CryptoError::PinExpired);
+        }
         self.failed_attempts = 0;
+        Ok(())
+    }
+
+    fn finish_failure(&mut self, attempt_gen: u64) -> Option<PinGateOutcome> {
+        if attempt_gen != self.generation {
+            return None;
+        }
+        self.in_flight = self.in_flight.saturating_sub(1);
+        Some(self.record_failure())
     }
 }
 
@@ -651,6 +764,7 @@ async fn read_mac_or_err(
 fn decode_peer_error(code: u8, detail: u8) -> CryptoError {
     match code {
         ERR_PIN_EXPIRED => CryptoError::PinExpired,
+        ERR_RATE_LIMITED => CryptoError::RateLimited,
         ERR_AUTH_FAILED => {
             let outcome = if detail == u8::MAX {
                 PinGateOutcome::Rotated
@@ -662,6 +776,13 @@ fn decode_peer_error(code: u8, detail: u8) -> CryptoError {
         other => {
             CryptoError::InvalidHandshakeMessage(format!("unknown peer error code {other:#x}"))
         }
+    }
+}
+
+fn outcome_detail(outcome: PinGateOutcome) -> u8 {
+    match outcome {
+        PinGateOutcome::RetryAllowed { remaining } => remaining,
+        PinGateOutcome::Rotated => u8::MAX,
     }
 }
 
@@ -705,33 +826,66 @@ pub async fn pair_as_receiver(
         PeerErrorOrPayload::PeerError(err) => return Err(err),
     };
 
-    let mut gate = pin_gate.lock().await;
-    if gate.rotate_if_expired() {
-        let _ = write_err_msg(&mut tls_stream, ERR_PIN_EXPIRED, u8::MAX).await;
-        return Err(CryptoError::PinExpired);
-    }
+    // Reserve an in-flight slot under a short synchronous lock; never hold PinGate across I/O.
+    let (pin_bytes, guard) = {
+        let mut gate = pin_gate.lock().await;
+        match gate.reserve_attempt() {
+            PinReservation::Reserved { pin, generation } => {
+                (pin, AttemptGuard::new(Arc::clone(&pin_gate), generation))
+            }
+            PinReservation::Expired => {
+                drop(gate);
+                let _ = write_err_msg(&mut tls_stream, ERR_PIN_EXPIRED, u8::MAX).await;
+                return Err(CryptoError::PinExpired);
+            }
+            PinReservation::RateLimited => {
+                drop(gate);
+                let _ = write_err_msg(&mut tls_stream, ERR_RATE_LIMITED, 0).await;
+                return Err(CryptoError::RateLimited);
+            }
+        }
+    };
 
-    let pin_bytes = Zeroizing::new(gate.current_pin().as_bytes().to_vec());
     let password = Password::new(&*pin_bytes);
     let (id_a, id_b) = build_spake2_identities(&sender_fp, &receiver_fp);
     let (spake_state, outbound_b) = Spake2::<Ed25519Group>::start_b(&password, &id_a, &id_b);
 
-    write_spake_msg(&mut tls_stream, MSG_SPAKE_B, &outbound_b).await?;
-    let sender_mac = read_mac_or_err(&mut tls_stream, MSG_CONFIRM_A).await?;
+    // Validate inbound SPAKE2 payload immediately before sending MSG_SPAKE_B or waiting on MAC.
+    let shared_key = match finish_spake2_key(spake_state, &spake_a_msg) {
+        Ok(key) => key,
+        Err(err) => {
+            let outcome = guard.settle_failure().await;
+            let detail = outcome.map_or(u8::MAX, outcome_detail);
+            let _ = write_err_msg(&mut tls_stream, ERR_AUTH_FAILED, detail).await;
+            return Err(err);
+        }
+    };
 
-    let shared_key = finish_spake2_key(spake_state, &spake_a_msg)?;
+    if let Err(err) = write_spake_msg(&mut tls_stream, MSG_SPAKE_B, &outbound_b).await {
+        let _ = guard.settle_failure().await;
+        return Err(err);
+    }
+    let sender_mac = match read_mac_or_err(&mut tls_stream, MSG_CONFIRM_A).await {
+        Ok(mac) => mac,
+        Err(err) => {
+            let _ = guard.settle_failure().await;
+            return Err(err);
+        }
+    };
+
     if verify_channel_binding(&shared_key, &sender_fp, &receiver_fp, &sender_mac).is_err() {
-        let outcome = gate.record_failure();
-        let detail = match outcome {
-            PinGateOutcome::RetryAllowed { remaining } => remaining,
-            PinGateOutcome::Rotated => u8::MAX,
+        let Some(outcome) = guard.settle_failure().await else {
+            let _ = write_err_msg(&mut tls_stream, ERR_PIN_EXPIRED, u8::MAX).await;
+            return Err(CryptoError::PinExpired);
         };
-        let _ = write_err_msg(&mut tls_stream, ERR_AUTH_FAILED, detail).await;
+        let _ = write_err_msg(&mut tls_stream, ERR_AUTH_FAILED, outcome_detail(outcome)).await;
         return Err(CryptoError::AuthenticationFailed { outcome });
     }
 
-    gate.reset_failures();
-    drop(gate);
+    if let Err(err) = guard.settle_success().await {
+        let _ = write_err_msg(&mut tls_stream, ERR_PIN_EXPIRED, u8::MAX).await;
+        return Err(err);
+    }
 
     let receiver_mac = compute_channel_binding_mac(&shared_key, &receiver_fp, &sender_fp);
     write_mac_msg(&mut tls_stream, MSG_CONFIRM_B, &receiver_mac).await?;
