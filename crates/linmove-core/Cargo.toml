@@ -9,8 +9,11 @@ default = []
 test-helpers = []
 
 [dependencies]
+nix = { version = "0.32", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
+thiserror = "2"
 
 [dev-dependencies]
 linmove-core = { path = ".", features = ["test-helpers"] }
 serde_json = "1"
+tempfile = "3"
