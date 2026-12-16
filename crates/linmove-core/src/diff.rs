@@ -1,0 +1,772 @@
+//! `SmartDiffEngine`: compares Sender and Receiver [`SystemProfile`] inventories to produce a
+//! safe, cross-distro [`MigrationPlan`], plus unprivileged local system profiling.
+
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::apps_adapter::{
+    check_libfuse2_available, probe_local_flatpaks, probe_local_snaps, scan_appimages,
+    split_heavy_app_profiles, DEFAULT_HEAVY_FLATPAK_THRESHOLD_BYTES,
+};
+use crate::de_adapter::probe_local_de;
+use crate::discovery::detect_firewall_status;
+use crate::hardware::{advise_gpu_drivers, probe_local_gpus, probe_local_secure_boot};
+use crate::model::{
+    CupsPrinter, DeKind, DeTransferPlan, DistroFamily, HostEntry, KeyringBackend, MigrationPlan,
+    SystemOpsPlan, SystemProfile, TransferItem,
+};
+use crate::os_adapter::{diff_packages, parse_os_release, probe_local_os};
+use crate::safety::{check_excluded, query_available_space, scan_home_directories};
+
+/// Builds a [`MigrationPlan`] from `sender` and `receiver` [`SystemProfile`] snapshots.
+pub fn build_migration_plan(
+    session_id: String,
+    sender: &SystemProfile,
+    receiver: &SystemProfile,
+) -> MigrationPlan {
+    let items: Vec<TransferItem> = sender
+        .home_entries
+        .iter()
+        .filter(|entry| !entry.rel_path.trim().is_empty())
+        .filter(|entry| check_excluded(Path::new(&entry.rel_path)).is_none())
+        .map(|entry| TransferItem {
+            rel_path: entry.rel_path.clone(),
+            size_bytes: entry.size_bytes,
+            is_dir: entry.is_dir,
+            category: classify_item_category(&entry.rel_path, entry.is_hidden),
+        })
+        .collect();
+
+    let de_transfer = build_de_transfer_plan(sender, receiver);
+
+    let (flatpaks, heavy_flatpaks) =
+        split_heavy_app_profiles(&sender.flatpaks, DEFAULT_HEAVY_FLATPAK_THRESHOLD_BYTES);
+
+    let appimages = sender.appimages.clone();
+
+    let (snaps, install_snaps) = if receiver.has_snapd {
+        let receiver_snap_names: HashSet<&str> =
+            receiver.snaps.iter().map(|s| s.name.as_str()).collect();
+        let install_snaps = sender
+            .snaps
+            .iter()
+            .filter(|s| !receiver_snap_names.contains(s.name.as_str()))
+            .cloned()
+            .collect();
+        (sender.snaps.clone(), install_snaps)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let install_packages = build_install_packages(sender, receiver, de_transfer.enabled_by_default);
+
+    let hosts_entries = filter_hosts_entries(
+        &sender.hosts_entries,
+        &receiver.hosts_entries,
+        &sender.hostname,
+    );
+
+    let cups_printers = filter_network_cups_printers(&sender.printers, &receiver.printers);
+
+    let system_ops = SystemOpsPlan {
+        session_id: session_id.clone(),
+        distro_family: receiver.distro_family,
+        target_username: receiver.username.clone(),
+        install_packages,
+        install_snaps,
+        hosts_entries,
+        cups_printers,
+        add_groups: Vec::new(),
+        enable_ntsync: false,
+        set_vm_max_map_count: false,
+        wifi_powersave_disable: false,
+        dns_servers: Vec::new(),
+        install_gpu_driver: None,
+    };
+
+    let hardware_recommendations =
+        advise_gpu_drivers(&receiver.gpus, receiver.distro_family, receiver.secure_boot);
+
+    let keyring_warning = build_keyring_warning(sender.keyring_backend, receiver.keyring_backend);
+
+    let items_bytes = items
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+    let flatpaks_bytes = flatpaks
+        .iter()
+        .fold(0u64, |acc, app| acc.saturating_add(app.data_bytes));
+    let appimages_bytes = appimages
+        .iter()
+        .filter(|app| !is_covered_by_items(&app.path, &items))
+        .fold(0u64, |acc, app| acc.saturating_add(app.size_bytes));
+    let total_selected_bytes = items_bytes
+        .saturating_add(flatpaks_bytes)
+        .saturating_add(appimages_bytes);
+
+    let receiver_sizes: HashMap<&str, u64> = receiver
+        .home_entries
+        .iter()
+        .map(|entry| (entry.rel_path.as_str(), entry.size_bytes))
+        .collect();
+    let backup_estimate_bytes = items
+        .iter()
+        .filter_map(|item| receiver_sizes.get(item.rel_path.as_str()).copied())
+        .fold(0u64, u64::saturating_add);
+
+    MigrationPlan {
+        session_id,
+        sender_username: sender.username.clone(),
+        receiver_username: receiver.username.clone(),
+        items,
+        de_transfer,
+        include_keyring: false,
+        keyring_warning,
+        flatpaks,
+        heavy_flatpaks,
+        appimages,
+        snaps,
+        system_ops,
+        hardware_recommendations,
+        running_app_warnings: Vec::new(),
+        total_selected_bytes,
+        backup_estimate_bytes,
+    }
+}
+
+fn classify_item_category(rel_path: &str, is_hidden: bool) -> String {
+    if rel_path == ".ssh"
+        || rel_path.starts_with(".ssh/")
+        || rel_path == ".gnupg"
+        || rel_path.starts_with(".gnupg/")
+    {
+        "keys".to_string()
+    } else if is_hidden {
+        "configs".to_string()
+    } else {
+        "files".to_string()
+    }
+}
+
+fn build_de_transfer_plan(sender: &SystemProfile, receiver: &SystemProfile) -> DeTransferPlan {
+    const GENERIC_SAFE_ITEMS: &[&str] = &[
+        ".local/share/fonts",
+        ".local/share/icons",
+        ".local/share/applications",
+    ];
+    const KDE_CANONICAL_ITEMS: &[&str] = &[
+        ".local/share/plasma",
+        ".local/share/color-schemes",
+        ".local/share/aurorae",
+        ".local/share/icons",
+        ".local/share/wallpapers",
+        ".config/kdeglobals",
+        ".config/kwinrc",
+        ".config/kglobalshortcutsrc",
+        ".config/plasma-org.kde.plasma.desktop-appletsrc",
+        ".config/Kvantum",
+        ".config/gtk-3.0",
+        ".config/gtk-4.0",
+        ".config/systemd/user",
+    ];
+    const GNOME_CANONICAL_ITEMS: &[&str] = &[
+        "dconf:interface-extensions-keybindings",
+        ".local/share/gnome-shell/extensions",
+        ".themes",
+        ".local/share/icons",
+        ".local/share/backgrounds",
+        ".config/gtk-3.0",
+        ".config/gtk-4.0",
+        ".config/systemd/user",
+    ];
+
+    match (sender.de, receiver.de) {
+        (DeKind::KdePlasma { major: s_maj }, DeKind::KdePlasma { major: r_maj }) => {
+            let reason = if s_maj == r_maj {
+                format!(
+                    "Matching KDE Plasma {s_maj} desktop environment; themes, color schemes, panels, shortcuts, and GTK/Kvantum settings will be transferred safely."
+                )
+            } else {
+                format!(
+                    "KDE Plasma {s_maj} to KDE Plasma {r_maj} detected; Plasma settings are compatible and will be staged safely without hardware configs."
+                )
+            };
+            DeTransferPlan {
+                enabled_by_default: true,
+                compatible: true,
+                reason,
+                items: collect_matching_or_default_de_items(
+                    &sender.home_entries,
+                    KDE_CANONICAL_ITEMS,
+                ),
+                apply_on_next_login: false,
+            }
+        }
+        (DeKind::Gnome, DeKind::Gnome) => DeTransferPlan {
+            enabled_by_default: true,
+            compatible: true,
+            reason: "Matching GNOME desktop environment; filtered dconf settings, extensions, themes, icons, and wallpapers will be transferred safely."
+                .to_string(),
+            items: collect_matching_or_default_de_items(
+                &sender.home_entries,
+                GNOME_CANONICAL_ITEMS,
+            ),
+            apply_on_next_login: false,
+        },
+        (DeKind::Generic, DeKind::Generic) => DeTransferPlan {
+            enabled_by_default: true,
+            compatible: true,
+            reason: "Generic desktop environments detected; fonts, icons, and .desktop application entries will be transferred."
+                .to_string(),
+            items: collect_matching_or_default_de_items(
+                &sender.home_entries,
+                GENERIC_SAFE_ITEMS,
+            ),
+            apply_on_next_login: false,
+        },
+        _ => {
+            let sender_label = format_de_name(sender.de);
+            let receiver_label = format_de_name(receiver.de);
+            DeTransferPlan {
+                enabled_by_default: false,
+                compatible: false,
+                reason: format!(
+                    "Desktop environment mismatch ({sender_label} -> {receiver_label}): full DE settings are disabled by default to avoid breaking the target desktop, while generic fonts, icons, and .desktop entries remain safe to transfer."
+                ),
+                items: collect_matching_or_default_de_items(
+                    &sender.home_entries,
+                    GENERIC_SAFE_ITEMS,
+                ),
+                apply_on_next_login: false,
+            }
+        }
+    }
+}
+
+fn collect_matching_or_default_de_items(
+    home_entries: &[crate::model::HomeEntry],
+    defaults: &[&str],
+) -> Vec<String> {
+    let present: Vec<String> = defaults
+        .iter()
+        .filter(|candidate| {
+            home_entries
+                .iter()
+                .any(|entry| entry.rel_path == **candidate)
+        })
+        .map(|s| (*s).to_string())
+        .collect();
+
+    if present.is_empty() {
+        defaults.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        present
+    }
+}
+
+fn format_de_name(de: DeKind) -> String {
+    match de {
+        DeKind::KdePlasma { major } => format!("KDE Plasma {major}"),
+        DeKind::Gnome => "GNOME".to_string(),
+        DeKind::Generic => "Generic DE".to_string(),
+    }
+}
+
+fn build_install_packages(
+    sender: &SystemProfile,
+    receiver: &SystemProfile,
+    de_enabled: bool,
+) -> Vec<String> {
+    let pkg_diff = diff_packages(
+        sender.distro_family,
+        receiver.distro_family,
+        &sender.packages,
+        &sender.aur_packages,
+        &receiver.packages,
+    );
+
+    let mut packages = if sender.distro_family == receiver.distro_family
+        && sender.distro_family != DistroFamily::Generic
+    {
+        pkg_diff.install_native
+    } else if sender.distro_family != DistroFamily::Generic
+        && receiver.distro_family != DistroFamily::Generic
+    {
+        pkg_diff
+            .mapped_cross_distro
+            .into_iter()
+            .map(|mapped| mapped.target)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !sender.appimages.is_empty() && !receiver.has_libfuse2 {
+        let libfuse_pkg = recommended_libfuse2_package(receiver);
+        if !receiver_has_any_package(receiver, &["libfuse2", "libfuse2t64", "fuse-libs", "fuse2"]) {
+            push_unique_pkg(&mut packages, libfuse_pkg);
+        }
+    }
+
+    if de_enabled && matches!(receiver.de, DeKind::KdePlasma { .. }) && sender_uses_kvantum(sender)
+    {
+        let kvantum_pkg = recommended_kvantum_package(receiver.distro_family);
+        if !receiver_has_any_package(
+            receiver,
+            &["kvantum", "qt5-style-kvantum", "qt6-style-kvantum"],
+        ) {
+            push_unique_pkg(&mut packages, kvantum_pkg);
+        }
+    }
+
+    packages
+}
+
+fn recommended_libfuse2_package(receiver: &SystemProfile) -> String {
+    match receiver.distro_family {
+        DistroFamily::DebianApt => {
+            let legacy_codename = receiver.version_codename.as_deref().is_some_and(|c| {
+                matches!(
+                    c.to_ascii_lowercase().as_str(),
+                    "bionic" | "focal" | "jammy" | "bullseye" | "bookworm"
+                )
+            });
+            if legacy_codename {
+                "libfuse2".to_string()
+            } else {
+                "libfuse2t64".to_string()
+            }
+        }
+        DistroFamily::FedoraDnf => "fuse-libs".to_string(),
+        DistroFamily::ArchPacman => "fuse2".to_string(),
+        DistroFamily::Generic => "libfuse2".to_string(),
+    }
+}
+
+fn recommended_kvantum_package(family: DistroFamily) -> String {
+    match family {
+        DistroFamily::DebianApt => "qt5-style-kvantum".to_string(),
+        DistroFamily::FedoraDnf | DistroFamily::ArchPacman | DistroFamily::Generic => {
+            "kvantum".to_string()
+        }
+    }
+}
+
+fn sender_uses_kvantum(sender: &SystemProfile) -> bool {
+    sender.home_entries.iter().any(|e| {
+        e.rel_path == ".config/Kvantum"
+            || e.rel_path.starts_with(".config/Kvantum/")
+            || e.rel_path == ".local/share/Kvantum"
+            || e.rel_path.starts_with(".local/share/Kvantum/")
+    }) || sender.packages.iter().any(|p| {
+        matches!(
+            p.as_str(),
+            "kvantum" | "qt5-style-kvantum" | "qt6-style-kvantum"
+        )
+    })
+}
+
+fn receiver_has_any_package(receiver: &SystemProfile, names: &[&str]) -> bool {
+    receiver
+        .packages
+        .iter()
+        .any(|p| names.iter().any(|n| p == n))
+}
+
+fn push_unique_pkg(packages: &mut Vec<String>, pkg: String) {
+    if !packages.iter().any(|existing| existing == &pkg) {
+        packages.push(pkg);
+    }
+}
+
+fn filter_hosts_entries(
+    sender_hosts: &[HostEntry],
+    receiver_hosts: &[HostEntry],
+    sender_hostname: &str,
+) -> Vec<HostEntry> {
+    let old_host_lower = sender_hostname.trim().to_ascii_lowercase();
+    let old_short_lower = old_host_lower.split('.').next().unwrap_or("").to_string();
+
+    let receiver_set: HashSet<(String, String)> = receiver_hosts
+        .iter()
+        .map(|h| {
+            (
+                h.ip.trim().to_string(),
+                h.hostname.trim().to_ascii_lowercase(),
+            )
+        })
+        .collect();
+
+    let mut seen = HashSet::new();
+    let mut filtered = Vec::new();
+
+    for entry in sender_hosts {
+        let ip = entry.ip.trim();
+        let hostname = entry.hostname.trim();
+        if ip.is_empty() || hostname.is_empty() {
+            continue;
+        }
+        let host_lower = hostname.to_ascii_lowercase();
+        let entry_short_lower = host_lower.split('.').next().unwrap_or("");
+
+        if is_loopback_default_hostname(&host_lower) {
+            continue;
+        }
+        if ip == "127.0.1.1"
+            && !old_short_lower.is_empty()
+            && (host_lower == old_host_lower || entry_short_lower == old_short_lower)
+        {
+            continue;
+        }
+        let key = (ip.to_string(), host_lower);
+        if receiver_set.contains(&key) || !seen.insert(key) {
+            continue;
+        }
+
+        filtered.push(HostEntry {
+            ip: ip.to_string(),
+            hostname: hostname.to_string(),
+        });
+    }
+
+    filtered
+}
+
+fn is_loopback_default_hostname(host_lower: &str) -> bool {
+    matches!(
+        host_lower,
+        "localhost"
+            | "localhost.localdomain"
+            | "localhost4"
+            | "localhost4.localdomain4"
+            | "localhost6"
+            | "localhost6.localdomain6"
+            | "ip6-localhost"
+            | "ip6-loopback"
+            | "ip6-allnodes"
+            | "ip6-allrouters"
+    )
+}
+
+fn filter_network_cups_printers(
+    sender_printers: &[CupsPrinter],
+    receiver_printers: &[CupsPrinter],
+) -> Vec<CupsPrinter> {
+    let receiver_names: HashSet<String> = receiver_printers
+        .iter()
+        .map(|p| p.name.trim().to_ascii_lowercase())
+        .collect();
+    let receiver_uris: HashSet<String> = receiver_printers
+        .iter()
+        .map(|p| p.uri.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut seen_names = HashSet::new();
+    let mut result = Vec::new();
+
+    for printer in sender_printers {
+        let uri_lower = printer.uri.trim().to_ascii_lowercase();
+        let is_network = uri_lower.starts_with("socket://")
+            || uri_lower.starts_with("ipp://")
+            || uri_lower.starts_with("ipps://")
+            || uri_lower.starts_with("lpd://");
+        if !is_network {
+            continue;
+        }
+
+        let name_lower = printer.name.trim().to_ascii_lowercase();
+        if receiver_names.contains(&name_lower) || receiver_uris.contains(&uri_lower) {
+            continue;
+        }
+        if seen_names.insert(name_lower) {
+            result.push(printer.clone());
+        }
+    }
+
+    result
+}
+
+fn build_keyring_warning(sender: KeyringBackend, receiver: KeyringBackend) -> Option<String> {
+    if sender != receiver && sender != KeyringBackend::None && receiver != KeyringBackend::None {
+        Some(format!(
+            "Cross-keyring migration ({sender:?} -> {receiver:?}): Chromium and Electron browser secrets rely on differing os_crypt backends and will be migrated on a best-effort basis."
+        ))
+    } else {
+        None
+    }
+}
+
+fn is_covered_by_items(rel_path: &str, items: &[TransferItem]) -> bool {
+    let target = Path::new(rel_path);
+    items.iter().any(|item| {
+        item.rel_path == rel_path || (item.is_dir && target.starts_with(Path::new(&item.rel_path)))
+    })
+}
+
+/// Parses `/etc/hosts` text into individual [`HostEntry`] mappings, stripping comments
+/// and ignoring malformed lines.
+pub fn parse_etc_hosts(content: &str) -> Vec<HostEntry> {
+    let mut entries = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut tokens = line.split_whitespace();
+        let Some(ip_str) = tokens.next() else {
+            continue;
+        };
+        if ip_str.parse::<IpAddr>().is_err() {
+            continue;
+        }
+        for host in tokens {
+            if !host.is_empty() {
+                entries.push(HostEntry {
+                    ip: ip_str.to_string(),
+                    hostname: host.to_string(),
+                });
+            }
+        }
+    }
+    entries
+}
+
+/// Parses `lpstat -v` and `lpstat -d` output into [`CupsPrinter`] records without root privileges.
+pub fn parse_lpstat_output(lpstat_v_stdout: &str, lpstat_d_stdout: &str) -> Vec<CupsPrinter> {
+    let default_printer = lpstat_d_stdout
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_prefix("system default destination:")
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty());
+
+    let mut printers = Vec::new();
+    let mut seen = HashSet::new();
+
+    for raw_line in lpstat_v_stdout.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("device for ") else {
+            continue;
+        };
+        let Some((name_part, uri_part)) = rest.split_once(':') else {
+            continue;
+        };
+        let name = name_part.trim();
+        let uri = uri_part.trim();
+        if name.is_empty() || uri.is_empty() || !seen.insert(name.to_string()) {
+            continue;
+        }
+        let is_default = default_printer.as_deref() == Some(name);
+        printers.push(CupsPrinter {
+            name: name.to_string(),
+            uri: uri.to_string(),
+            paper: "A4".to_string(),
+            is_default,
+        });
+    }
+
+    printers
+}
+
+/// Detects the active local keyring backend from running processes, config files, and DE.
+pub fn detect_keyring_backend(de: DeKind, home: &Path, proc_root: &Path) -> KeyringBackend {
+    let mut has_kwallet_proc = false;
+    let mut has_gnome_keyring_proc = false;
+
+    if let Ok(entries) = fs::read_dir(proc_root) {
+        for entry in entries.flatten() {
+            let comm_path = entry.path().join("comm");
+            let Ok(comm) = fs::read_to_string(comm_path) else {
+                continue;
+            };
+            let comm = comm.trim();
+            if matches!(comm, "kwalletd6" | "kwalletd5") {
+                has_kwallet_proc = true;
+            } else if comm == "gnome-keyring-d" || comm == "gnome-keyring-daemon" {
+                has_gnome_keyring_proc = true;
+            }
+        }
+    }
+
+    if has_kwallet_proc {
+        return KeyringBackend::KWallet;
+    }
+    if has_gnome_keyring_proc {
+        return KeyringBackend::GnomeKeyring;
+    }
+
+    match de {
+        DeKind::KdePlasma { .. } => KeyringBackend::KWallet,
+        DeKind::Gnome => KeyringBackend::GnomeKeyring,
+        DeKind::Generic => {
+            if home.join(".config/kwalletrc").is_file() {
+                KeyringBackend::KWallet
+            } else if home.join(".local/share/keyrings").is_dir() {
+                KeyringBackend::GnomeKeyring
+            } else {
+                KeyringBackend::None
+            }
+        }
+    }
+}
+
+/// Probes the local Linux machine without root privileges to build a complete [`SystemProfile`].
+pub fn probe_local_system_profile() -> SystemProfile {
+    let hostname = probe_local_hostname();
+    let username = probe_local_username();
+    let home_dir = probe_local_home(&username);
+    let home_path = PathBuf::from(&home_dir);
+
+    let (distro_id, version_codename, distro_family, packages, aur_packages) =
+        match probe_local_os() {
+            Ok(os) => (
+                os.os_release.id,
+                os.os_release.version_codename,
+                os.distro_family,
+                os.packages,
+                os.aur_packages,
+            ),
+            Err(_) => {
+                let fallback = fs::read_to_string("/etc/os-release")
+                    .or_else(|_| fs::read_to_string("/usr/lib/os-release"))
+                    .map(|raw| parse_os_release(&raw))
+                    .ok();
+                match fallback {
+                    Some(rel) => (
+                        if rel.id.is_empty() {
+                            "linux".to_string()
+                        } else {
+                            rel.id
+                        },
+                        rel.version_codename,
+                        rel.distro_family,
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                    None => (
+                        "linux".to_string(),
+                        None,
+                        DistroFamily::Generic,
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                }
+            }
+        };
+
+    let de = probe_local_de();
+    let free_bytes = query_available_space(&home_path).unwrap_or(0);
+    let flatpaks = probe_local_flatpaks(&home_path);
+    let appimages = scan_appimages(&home_path);
+    let (has_snapd, snaps) = probe_local_snaps();
+    let printers = probe_local_printers();
+    let gpus = probe_local_gpus();
+    let secure_boot = probe_local_secure_boot();
+    let keyring_backend = detect_keyring_backend(de, &home_path, Path::new("/proc"));
+    let firewall = detect_firewall_status();
+    let hosts_entries = fs::read_to_string("/etc/hosts")
+        .map(|raw| parse_etc_hosts(&raw))
+        .unwrap_or_default();
+    let home_entries = scan_home_directories(&home_path).unwrap_or_default();
+    let has_libfuse2 = check_libfuse2_available();
+
+    SystemProfile {
+        hostname,
+        username,
+        home_dir,
+        distro_id,
+        version_codename,
+        distro_family,
+        de,
+        free_bytes,
+        packages,
+        aur_packages,
+        flatpaks,
+        appimages,
+        snaps,
+        printers,
+        gpus,
+        secure_boot,
+        keyring_backend,
+        firewall,
+        hosts_entries,
+        home_entries,
+        has_libfuse2,
+        has_snapd,
+    }
+}
+
+fn probe_local_hostname() -> String {
+    if let Ok(raw) = fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(env_host) = env::var("HOSTNAME") {
+        let trimmed = env_host.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "linux-host".to_string()
+}
+
+fn probe_local_username() -> String {
+    for var in ["USER", "LOGNAME"] {
+        if let Ok(val) = env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "user".to_string()
+}
+
+fn probe_local_home(username: &str) -> String {
+    if let Ok(val) = env::var("HOME") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    format!("/home/{username}")
+}
+
+fn probe_local_printers() -> Vec<CupsPrinter> {
+    let Ok(v_out) = Command::new("lpstat")
+        .arg("-v")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !v_out.status.success() {
+        return Vec::new();
+    }
+    let d_stdout = Command::new("lpstat")
+        .arg("-d")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let v_stdout = String::from_utf8_lossy(&v_out.stdout);
+    parse_lpstat_output(&v_stdout, &d_stdout)
+}
