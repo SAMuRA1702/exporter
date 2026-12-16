@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -19,6 +20,8 @@ use crate::safety::{check_excluded, validate_target_path};
 pub enum DeError {
     #[error("invalid or unsafe relative DE config path: {0}")]
     InvalidConfigPath(String),
+    #[error("invalid path for systemd unit: {0}")]
+    InvalidUnitPath(String),
     #[error("I/O error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -343,17 +346,20 @@ fn normalize_safe_relative_path(raw: &str) -> Result<PathBuf, DeError> {
 }
 
 /// Generates the systemd user oneshot unit (`linmove-apply-de.service`) that copies staged
-/// KDE Plasma configs into `$HOME/.config` before `plasmashell` starts and disables itself.
-pub fn generate_kde_next_login_unit(staging_dir: &Path, home_dir: &Path) -> String {
-    let config_dir = home_dir.join(".config");
-    let staging_str = staging_dir.to_string_lossy();
-    let staging_dot_config = staging_dir.join(".config");
-    let staging_quoted = shell_single_quote(&staging_str);
-    let staging_dot_config_quoted = shell_single_quote(&staging_dot_config.to_string_lossy());
-    let config_dir_quoted = shell_single_quote(&config_dir.to_string_lossy());
-    let condition_path = systemd_quote_path(&staging_str);
+/// KDE Plasma configs into `$HOME/.config` and `$HOME/.local` before `plasmashell` starts,
+/// refreshes `kbuildsycoca6`, and disables itself.
+pub fn generate_kde_next_login_unit(
+    staging_dir: &Path,
+    home_dir: &Path,
+) -> Result<String, DeError> {
+    let staging_str = validate_systemd_path(staging_dir)?;
+    let home_str = validate_systemd_path(home_dir)?;
 
-    format!(
+    let condition_path = escape_systemd_specifiers(&staging_str);
+    let staging_arg = systemd_c_quote_arg(&staging_str);
+    let home_arg = systemd_c_quote_arg(&home_str);
+
+    Ok(format!(
         "[Unit]\n\
          Description=LinMove Apply Staged KDE Plasma Configuration\n\
          ConditionPathExists={condition_path}\n\
@@ -361,26 +367,41 @@ pub fn generate_kde_next_login_unit(staging_dir: &Path, home_dir: &Path) -> Stri
          \n\
          [Service]\n\
          Type=oneshot\n\
-         ExecStart=/bin/sh -c 'mkdir -p {config_dir_quoted} && if [ -d {staging_dot_config_quoted} ]; then cp -a {staging_dot_config_quoted}/. {config_dir_quoted}/; fi && find {staging_quoted} -mindepth 1 -maxdepth 1 ! -name .config -exec cp -a {{}} {config_dir_quoted}/ +'\n\
+         ExecStart=/bin/sh -c 'set -e; mkdir -p \"$2/.config\"; for d in .config .local .themes .icons .fonts; do if [ -d \"$1/$d\" ]; then mkdir -p \"$2/$d\"; cp -a \"$1/$d/.\" \"$2/$d/\"; fi; done; for f in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; case \"${{f##*/}}\" in .config|.local|.themes|.icons|.fonts) ;; .gtkrc-2.0) cp -a \"$f\" \"$2/\" ;; *) cp -a \"$f\" \"$2/.config/\" ;; esac; done' linmove-apply {staging_arg} {home_arg}\n\
+         ExecStartPost=-/bin/sh -c 'command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental || true'\n\
          ExecStartPost=-/usr/bin/env systemctl --user disable linmove-apply-de.service\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n"
-    )
+    ))
 }
 
-fn shell_single_quote(raw: &str) -> String {
-    let escaped = raw.replace('\'', "'\\''");
-    format!("'{escaped}'")
-}
-
-fn systemd_quote_path(raw: &str) -> String {
-    if raw.contains([' ', '\t', '"', '\\']) {
-        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    } else {
-        raw.to_string()
+fn validate_systemd_path(path: &Path) -> Result<String, DeError> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty()
+        || bytes
+            .iter()
+            .any(|&b| b == 0 || b == b'\n' || b == b'\r' || b < 0x20 || b == 0x7f)
+    {
+        return Err(DeError::InvalidUnitPath(
+            path.to_string_lossy().into_owned(),
+        ));
     }
+    path.to_str()
+        .map(ToString::to_string)
+        .ok_or_else(|| DeError::InvalidUnitPath(path.to_string_lossy().into_owned()))
+}
+
+fn escape_systemd_specifiers(raw: &str) -> String {
+    raw.replace('%', "%%")
+}
+
+fn systemd_c_quote_arg(raw: &str) -> String {
+    let escaped = raw
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("\"{escaped}\"")
 }
 
 /// Filters a `dconf dump /` text snapshot, keeping safe user interface, extension,

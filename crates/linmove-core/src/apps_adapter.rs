@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::model::{AppImageInfo, FlatpakApp, FlatpakScope, SnapApp};
+use crate::safety::{check_excluded, validate_target_path};
 
 /// Default threshold (5 GiB) above which Flatpak user data profiles are split into `heavy_flatpaks`.
 pub const DEFAULT_HEAVY_FLATPAK_THRESHOLD_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -182,26 +183,41 @@ pub fn split_heavy_app_profiles(
     (normal, heavy)
 }
 
-/// Lists Flatpak permission override files inside `~/.local/share/flatpak/overrides`.
+/// Lists Flatpak permission override files inside `~/.local/share/flatpak/overrides`,
+/// rejecting escaping symlinks via [`validate_target_path`].
 pub fn find_flatpak_overrides(home: &Path) -> Vec<String> {
     let Ok(canonical_home) = fs::canonicalize(home) else {
         return Vec::new();
     };
-    let overrides_dir = canonical_home.join(".local/share/flatpak/overrides");
+    let Ok(overrides_dir) =
+        validate_target_path(&canonical_home, Path::new(".local/share/flatpak/overrides"))
+    else {
+        return Vec::new();
+    };
+    if !overrides_dir.is_dir() {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(&overrides_dir) else {
         return Vec::new();
     };
     let mut results = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
             continue;
         };
-        if !meta.file_type().is_file() {
+        let rel = format!(".local/share/flatpak/overrides/{name}");
+        let rel_path = Path::new(&rel);
+        if check_excluded(rel_path).is_some() {
             continue;
         }
-        if let Some(name) = entry.file_name().to_str() {
-            results.push(format!(".local/share/flatpak/overrides/{name}"));
+        let Ok(resolved) = validate_target_path(&canonical_home, rel_path) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&resolved) else {
+            continue;
+        };
+        if meta.is_file() {
+            results.push(rel);
         }
     }
     results.sort();
@@ -631,23 +647,16 @@ pub fn parse_snap_list(stdout: &str) -> Vec<SnapApp> {
             continue;
         }
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.is_empty() {
+        if cols.len() < 6 {
             continue;
         }
         let name = cols[0];
-        if name.eq_ignore_ascii_case("name")
-            && cols
-                .get(1)
-                .is_some_and(|c| c.eq_ignore_ascii_case("version"))
-        {
+        let rev = cols[2];
+        if rev.is_empty() || !rev.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
 
-        let notes = if cols.len() >= 6 {
-            cols[cols.len() - 1]
-        } else {
-            "-"
-        };
+        let notes = cols[cols.len() - 1];
 
         if is_snap_runtime_or_base(name, notes) {
             continue;

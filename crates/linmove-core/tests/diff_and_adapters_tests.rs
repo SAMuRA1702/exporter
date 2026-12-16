@@ -221,13 +221,16 @@ fn stage_kde_configs_and_generate_next_login_unit() {
 
     assert!(stage_kde_configs(&staging, &[("../etc/passwd".into(), b"bad".to_vec())]).is_err());
 
-    let unit = generate_kde_next_login_unit(&staging, &home);
+    let unit = generate_kde_next_login_unit(&staging, &home).unwrap();
     assert!(unit.contains("[Unit]"));
     assert!(unit.contains("Before="));
     assert!(unit.contains("plasma-plasmashell.service"));
     assert!(unit.contains("Type=oneshot"));
-    assert!(unit.contains(&staging.display().to_string()));
-    assert!(unit.contains(&home.join(".config").display().to_string()));
+    assert!(unit.contains(&format!("ConditionPathExists={}", staging.display())));
+    assert!(unit.contains(&home.display().to_string()));
+    assert!(unit.contains(".config"));
+    assert!(unit.contains(".local"));
+    assert!(unit.contains("kbuildsycoca6 --noincremental"));
     assert!(unit.contains("systemctl --user disable linmove-apply-de.service"));
 }
 
@@ -965,4 +968,168 @@ fn de_inventory_and_dconf_result_roundtrip_snake_case_json() {
     assert!(json.contains("\"includes_dconf\""));
     let decoded: DeInventory = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, inv);
+}
+
+#[test]
+fn regression_kde_next_login_unit_rejects_control_chars_escapes_percent_and_preserves_local() {
+    assert!(
+        generate_kde_next_login_unit(Path::new("/tmp/bad\n[Service]"), Path::new("/home/a"))
+            .is_err()
+    );
+    assert!(
+        generate_kde_next_login_unit(Path::new("/tmp/ok"), Path::new("/home/a\rEvil")).is_err()
+    );
+    assert!(generate_kde_next_login_unit(Path::new("/tmp/ok\0x"), Path::new("/home/a")).is_err());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let staging = tmp.path().join("stage 50% dir");
+    let home = tmp.path().join("home 100% dir");
+    fs::create_dir_all(staging.join(".config")).unwrap();
+    fs::create_dir_all(staging.join(".local/share/color-schemes")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(staging.join(".config/kdeglobals"), b"k=1").unwrap();
+    fs::write(
+        staging.join(".local/share/color-schemes/Nordic.colors"),
+        b"c=2",
+    )
+    .unwrap();
+    fs::write(staging.join("kwinrc"), b"w=3").unwrap();
+
+    let unit = generate_kde_next_login_unit(&staging, &home).unwrap();
+    // ConditionPathExists must be unquoted and escape '%' as '%%'.
+    let expected_cond = format!(
+        "ConditionPathExists={}",
+        staging.display().to_string().replace('%', "%%")
+    );
+    assert!(unit.lines().any(|l| l == expected_cond), "unit:\n{unit}");
+    assert!(unit.contains("100%%"));
+    assert!(unit.contains("kbuildsycoca6 --noincremental"));
+
+    // Extract the `/bin/sh -c '<script>'` body from ExecStart and execute it against real dirs
+    // with $1 = staging and $2 = home to verify `.local` goes to `$HOME/.local` (not `.config`).
+    let exec_line = unit
+        .lines()
+        .find(|l| l.starts_with("ExecStart=/bin/sh -c '"))
+        .expect("ExecStart line");
+    let after_prefix = exec_line.strip_prefix("ExecStart=/bin/sh -c '").unwrap();
+    let script_end = after_prefix.find("' ").unwrap();
+    let script = &after_prefix[..script_end];
+
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg("linmove-apply")
+        .arg(&staging)
+        .arg(&home)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read(home.join(".config/kdeglobals")).unwrap(), b"k=1");
+    assert_eq!(fs::read(home.join(".config/kwinrc")).unwrap(), b"w=3");
+    assert_eq!(
+        fs::read(home.join(".local/share/color-schemes/Nordic.colors")).unwrap(),
+        b"c=2"
+    );
+    assert!(!home.join(".config/.local").exists());
+    assert!(!home.join(".config/share").exists());
+}
+
+#[test]
+fn regression_merge_de_items_wires_collect_de_items_and_kde_sets_apply_on_next_login() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    for rel in [
+        ".config/kdeglobals",
+        ".config/kwinrc",
+        ".config/Kvantum/kvantum.kvconfig",
+        ".local/share/color-schemes/Breeze.colors",
+        ".config/kwinoutputconfig.json",
+    ] {
+        let p = home.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"data").unwrap();
+    }
+
+    let mut entries = Vec::new();
+    merge_de_items_into_home_entries(&mut entries, DeKind::KdePlasma { major: 6 }, &home);
+    assert!(entries.iter().any(|e| e.rel_path == ".config/kdeglobals"));
+    assert!(entries.iter().any(|e| e.rel_path == ".config/Kvantum"));
+    assert!(entries
+        .iter()
+        .any(|e| e.rel_path == ".local/share/color-schemes"));
+    assert!(!entries
+        .iter()
+        .any(|e| e.rel_path.contains("kwinoutputconfig")));
+
+    let mut sender =
+        SystemProfile::sample_for_test(DistroFamily::DebianApt, DeKind::KdePlasma { major: 6 });
+    sender.home_entries = entries;
+    let kde_recv =
+        SystemProfile::sample_for_test(DistroFamily::FedoraDnf, DeKind::KdePlasma { major: 6 });
+    let gnome_recv = SystemProfile::sample_for_test(DistroFamily::FedoraDnf, DeKind::Gnome);
+
+    let kde_plan = build_migration_plan("s-kde".into(), &sender, &kde_recv);
+    assert!(kde_plan.de_transfer.compatible);
+    assert!(kde_plan.de_transfer.apply_on_next_login);
+    assert!(kde_plan
+        .de_transfer
+        .items
+        .iter()
+        .any(|i| i == ".config/Kvantum"));
+    assert!(kde_plan
+        .system_ops
+        .install_packages
+        .contains(&"kvantum".to_string()));
+
+    let mut gnome_sender = SystemProfile::sample_for_test(DistroFamily::DebianApt, DeKind::Gnome);
+    gnome_sender.home_entries = vec![];
+    let gnome_plan = build_migration_plan("s-gnome".into(), &gnome_sender, &gnome_recv);
+    assert!(gnome_plan.de_transfer.compatible);
+    assert!(!gnome_plan.de_transfer.apply_on_next_login);
+}
+
+#[test]
+fn regression_find_flatpak_overrides_rejects_escaping_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(home.join(".local/share/flatpak")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret"), b"secret").unwrap();
+
+    // Case A: overrides directory itself is an escaping symlink
+    symlink(&outside, home.join(".local/share/flatpak/overrides")).unwrap();
+    assert!(find_flatpak_overrides(&home).is_empty());
+
+    // Case B: overrides directory is real, containing one valid file and one escaping symlink
+    fs::remove_file(home.join(".local/share/flatpak/overrides")).unwrap();
+    let overrides = home.join(".local/share/flatpak/overrides");
+    fs::create_dir_all(&overrides).unwrap();
+    fs::write(overrides.join("global"), b"[Context]\n").unwrap();
+    symlink(outside.join("secret"), overrides.join("evil.override")).unwrap();
+
+    assert_eq!(
+        find_flatpak_overrides(&home),
+        vec![".local/share/flatpak/overrides/global"]
+    );
+}
+
+#[test]
+fn regression_parse_snap_list_ignores_no_snaps_message_and_non_numeric_rev() {
+    let empty_msg = "No snaps are installed yet.\n";
+    assert!(parse_snap_list(empty_msg).is_empty());
+
+    let mixed = "\
+No snaps are installed yet.
+warning: some non tabular notice with six words here
+Name               Version          Rev    Tracking       Publisher   Notes
+firefox            131.0.3-1        5134   latest/stable  mozilla✓    -
+";
+    assert_eq!(
+        parse_snap_list(mixed),
+        vec![SnapApp {
+            name: "firefox".into(),
+            classic: false,
+        }]
+    );
 }

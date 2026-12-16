@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::net::IpAddr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -12,15 +13,17 @@ use crate::apps_adapter::{
     check_libfuse2_available, probe_local_flatpaks, probe_local_snaps, scan_appimages,
     split_heavy_app_profiles, DEFAULT_HEAVY_FLATPAK_THRESHOLD_BYTES,
 };
-use crate::de_adapter::probe_local_de;
+use crate::de_adapter::{collect_de_items, probe_local_de};
 use crate::discovery::detect_firewall_status;
 use crate::hardware::{advise_gpu_drivers, probe_local_gpus, probe_local_secure_boot};
 use crate::model::{
-    CupsPrinter, DeKind, DeTransferPlan, DistroFamily, HostEntry, KeyringBackend, MigrationPlan,
-    SystemOpsPlan, SystemProfile, TransferItem,
+    CupsPrinter, DeKind, DeTransferPlan, DistroFamily, HomeEntry, HostEntry, KeyringBackend,
+    MigrationPlan, SystemOpsPlan, SystemProfile, TransferItem,
 };
 use crate::os_adapter::{diff_packages, parse_os_release, probe_local_os};
-use crate::safety::{check_excluded, query_available_space, scan_home_directories};
+use crate::safety::{
+    check_excluded, query_available_space, scan_home_directories, validate_target_path,
+};
 
 /// Builds a [`MigrationPlan`] from `sender` and `receiver` [`SystemProfile`] snapshots.
 pub fn build_migration_plan(
@@ -183,7 +186,7 @@ fn build_de_transfer_plan(sender: &SystemProfile, receiver: &SystemProfile) -> D
         ".config/systemd/user",
     ];
 
-    match (sender.de, receiver.de) {
+    let (compatible, enabled_by_default, reason, items) = match (sender.de, receiver.de) {
         (DeKind::KdePlasma { major: s_maj }, DeKind::KdePlasma { major: r_maj }) => {
             let reason = if s_maj == r_maj {
                 format!(
@@ -194,77 +197,145 @@ fn build_de_transfer_plan(sender: &SystemProfile, receiver: &SystemProfile) -> D
                     "KDE Plasma {s_maj} to KDE Plasma {r_maj} detected; Plasma settings are compatible and will be staged safely without hardware configs."
                 )
             };
-            DeTransferPlan {
-                enabled_by_default: true,
-                compatible: true,
-                reason,
-                items: collect_matching_or_default_de_items(
-                    &sender.home_entries,
-                    KDE_CANONICAL_ITEMS,
-                ),
-                apply_on_next_login: false,
-            }
+            let items = collect_matching_or_default_de_items(
+                &sender.home_entries,
+                KDE_CANONICAL_ITEMS,
+                is_kde_de_entry,
+            );
+            (true, true, reason, items)
         }
-        (DeKind::Gnome, DeKind::Gnome) => DeTransferPlan {
-            enabled_by_default: true,
-            compatible: true,
-            reason: "Matching GNOME desktop environment; filtered dconf settings, extensions, themes, icons, and wallpapers will be transferred safely."
-                .to_string(),
-            items: collect_matching_or_default_de_items(
+        (DeKind::Gnome, DeKind::Gnome) => {
+            let mut items = collect_matching_or_default_de_items(
                 &sender.home_entries,
                 GNOME_CANONICAL_ITEMS,
-            ),
-            apply_on_next_login: false,
-        },
-        (DeKind::Generic, DeKind::Generic) => DeTransferPlan {
-            enabled_by_default: true,
-            compatible: true,
-            reason: "Generic desktop environments detected; fonts, icons, and .desktop application entries will be transferred."
+                is_gnome_de_entry,
+            );
+            if !items
+                .iter()
+                .any(|i| i == "dconf:interface-extensions-keybindings")
+            {
+                items.insert(0, "dconf:interface-extensions-keybindings".to_string());
+            }
+            (
+                true,
+                true,
+                "Matching GNOME desktop environment; filtered dconf settings, extensions, themes, icons, and wallpapers will be transferred safely."
+                    .to_string(),
+                items,
+            )
+        }
+        (DeKind::Generic, DeKind::Generic) => (
+            true,
+            true,
+            "Generic desktop environments detected; fonts, icons, and .desktop application entries will be transferred."
                 .to_string(),
-            items: collect_matching_or_default_de_items(
+            collect_matching_or_default_de_items(
                 &sender.home_entries,
                 GENERIC_SAFE_ITEMS,
+                is_generic_de_entry,
             ),
-            apply_on_next_login: false,
-        },
+        ),
         _ => {
             let sender_label = format_de_name(sender.de);
             let receiver_label = format_de_name(receiver.de);
-            DeTransferPlan {
-                enabled_by_default: false,
-                compatible: false,
-                reason: format!(
+            (
+                false,
+                false,
+                format!(
                     "Desktop environment mismatch ({sender_label} -> {receiver_label}): full DE settings are disabled by default to avoid breaking the target desktop, while generic fonts, icons, and .desktop entries remain safe to transfer."
                 ),
-                items: collect_matching_or_default_de_items(
+                collect_matching_or_default_de_items(
                     &sender.home_entries,
                     GENERIC_SAFE_ITEMS,
+                    is_generic_de_entry,
                 ),
-                apply_on_next_login: false,
-            }
+            )
         }
+    };
+
+    DeTransferPlan {
+        enabled_by_default,
+        compatible,
+        reason,
+        items,
+        apply_on_next_login: matches!(receiver.de, DeKind::KdePlasma { .. }) && compatible,
     }
 }
 
 fn collect_matching_or_default_de_items(
-    home_entries: &[crate::model::HomeEntry],
+    home_entries: &[HomeEntry],
     defaults: &[&str],
+    predicate: fn(&str) -> bool,
 ) -> Vec<String> {
-    let present: Vec<String> = defaults
-        .iter()
-        .filter(|candidate| {
-            home_entries
-                .iter()
-                .any(|entry| entry.rel_path == **candidate)
-        })
-        .map(|s| (*s).to_string())
-        .collect();
+    let mut present = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in home_entries {
+        if predicate(&entry.rel_path) && seen.insert(entry.rel_path.clone()) {
+            present.push(entry.rel_path.clone());
+        }
+    }
 
     if present.is_empty() {
         defaults.iter().map(|s| (*s).to_string()).collect()
     } else {
         present
     }
+}
+
+fn is_generic_de_entry(rel: &str) -> bool {
+    matches!(
+        rel,
+        ".local/share/fonts"
+            | ".fonts"
+            | ".local/share/icons"
+            | ".icons"
+            | ".local/share/applications"
+    )
+}
+
+fn is_gnome_de_entry(rel: &str) -> bool {
+    is_generic_de_entry(rel)
+        || matches!(
+            rel,
+            ".local/share/gnome-shell/extensions"
+                | ".themes"
+                | ".local/share/themes"
+                | ".local/share/backgrounds"
+                | ".local/share/wallpapers"
+                | ".config/gtk-3.0"
+                | ".config/gtk-4.0"
+                | ".gtkrc-2.0"
+                | ".config/systemd/user"
+        )
+}
+
+fn is_kde_de_entry(rel: &str) -> bool {
+    is_generic_de_entry(rel)
+        || rel.starts_with(".config/plasma")
+        || matches!(
+            rel,
+            ".local/share/plasma"
+                | ".local/share/color-schemes"
+                | ".local/share/aurorae"
+                | ".local/share/wallpapers"
+                | ".themes"
+                | ".local/share/themes"
+                | ".config/Kvantum"
+                | ".local/share/Kvantum"
+                | ".config/gtk-3.0"
+                | ".config/gtk-4.0"
+                | ".gtkrc-2.0"
+                | ".config/systemd/user"
+                | ".config/kwinrc"
+                | ".config/kdeglobals"
+                | ".config/kglobalshortcutsrc"
+                | ".config/kcminputrc"
+                | ".config/kscreenlockerrc"
+                | ".config/ksmserverrc"
+                | ".config/breezerc"
+                | ".config/dolphinrc"
+                | ".config/konsolerc"
+        )
 }
 
 fn format_de_name(de: DeKind) -> String {
@@ -673,7 +744,8 @@ pub fn probe_local_system_profile() -> SystemProfile {
     let hosts_entries = fs::read_to_string("/etc/hosts")
         .map(|raw| parse_etc_hosts(&raw))
         .unwrap_or_default();
-    let home_entries = scan_home_directories(&home_path).unwrap_or_default();
+    let mut home_entries = scan_home_directories(&home_path).unwrap_or_default();
+    merge_de_items_into_home_entries(&mut home_entries, de, &home_path);
     let has_libfuse2 = check_libfuse2_available();
 
     SystemProfile {
@@ -769,4 +841,106 @@ fn probe_local_printers() -> Vec<CupsPrinter> {
         .unwrap_or_default();
     let v_stdout = String::from_utf8_lossy(&v_out.stdout);
     parse_lpstat_output(&v_stdout, &d_stdout)
+}
+
+/// Discovers desktop-environment items via [`collect_de_items`] and merges any missing entries
+/// (with symlink-safe byte sizes) into `home_entries` without duplicates.
+pub fn merge_de_items_into_home_entries(
+    home_entries: &mut Vec<HomeEntry>,
+    de: DeKind,
+    home_dir: &Path,
+) {
+    let Ok(canonical_home) = fs::canonicalize(home_dir) else {
+        return;
+    };
+    let mut existing: HashSet<String> = home_entries.iter().map(|e| e.rel_path.clone()).collect();
+    let de_inventory = collect_de_items(&de, &canonical_home);
+
+    for rel in de_inventory.items {
+        if existing.contains(&rel) {
+            continue;
+        }
+        let Some((size_bytes, is_dir)) = measure_de_rel_entry(&canonical_home, Path::new(&rel))
+        else {
+            continue;
+        };
+        existing.insert(rel.clone());
+        home_entries.push(HomeEntry {
+            is_hidden: rel.starts_with('.'),
+            rel_path: rel,
+            size_bytes,
+            is_dir,
+            selected_by_default: true,
+        });
+    }
+
+    home_entries.sort_by(|a, b| {
+        a.is_hidden
+            .cmp(&b.is_hidden)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+}
+
+fn measure_de_rel_entry(canonical_home: &Path, rel_path: &Path) -> Option<(u64, bool)> {
+    if check_excluded(rel_path).is_some() {
+        return None;
+    }
+    let resolved = validate_target_path(canonical_home, rel_path).ok()?;
+    let meta = fs::metadata(&resolved).ok()?;
+    if meta.is_file() {
+        return Some((meta.len(), false));
+    }
+    if meta.is_dir() {
+        let mut visited = HashSet::new();
+        let bytes = measure_dir_safe(&resolved, rel_path, canonical_home, &mut visited);
+        return Some((bytes, true));
+    }
+    None
+}
+
+fn measure_dir_safe(
+    dir_path: &Path,
+    rel_dir: &Path,
+    canonical_home: &Path,
+    visited: &mut HashSet<(u64, u64)>,
+) -> u64 {
+    let Ok(dir_meta) = fs::symlink_metadata(dir_path) else {
+        return 0;
+    };
+    if !dir_meta.file_type().is_dir() || !visited.insert((dir_meta.dev(), dir_meta.ino())) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir_path) else {
+        return 0;
+    };
+
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let child_rel = rel_dir.join(&name);
+        if check_excluded(&child_rel).is_some() {
+            continue;
+        }
+        let child_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&child_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if validate_target_path(canonical_home, &child_rel).is_ok() {
+                total = total.saturating_add(meta.len());
+            }
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            total = total.saturating_add(measure_dir_safe(
+                &child_path,
+                &child_rel,
+                canonical_home,
+                visited,
+            ));
+        } else if meta.file_type().is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
 }
