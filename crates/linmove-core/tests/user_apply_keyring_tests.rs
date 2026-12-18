@@ -1,13 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream as StdUnixStream};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use linmove_core::keyring::{
-    check_cross_keyring_warning, receive_keyring_entries, send_keyring_entries,
-    transfer_keyring_entries, InMemoryKeyringStore, KeyringError, KeyringStore, SecretEntry,
-    SecretServiceStore,
+    check_cross_keyring_warning, kwallet_entry_to_secret_entry, receive_keyring_entries,
+    secret_entry_to_kwallet_target, send_keyring_entries, transfer_keyring_entries,
+    InMemoryKeyringStore, KWalletEntryType, KeyringError, KeyringStore, SecretEntry,
+    SecretServiceStore, KWALLET_ENTRY_TYPE_ATTR, KWALLET_FOLDER_ATTR, KWALLET_KEY_ATTR,
 };
 use linmove_core::model::KeyringBackend;
 use linmove_core::user_apply::{
@@ -519,6 +521,490 @@ async fn secret_service_store_rejects_none_backend() {
         .await
         .unwrap_err();
     assert!(matches!(err, KeyringError::NoBackend));
+}
+
+#[test]
+fn regression_kwallet_dbus_mapping_roundtrips_folders_keys_and_entry_types() {
+    let pw_entry = kwallet_entry_to_secret_entry(
+        "Chrome Keys",
+        "Chrome Safe Storage",
+        KWalletEntryType::Password,
+        Zeroizing::new(b"v10-kwallet-secret".to_vec()),
+    );
+    assert_eq!(pw_entry.label, "Chrome Keys/Chrome Safe Storage");
+    assert_eq!(
+        pw_entry
+            .attributes
+            .get(KWALLET_FOLDER_ATTR)
+            .map(String::as_str),
+        Some("Chrome Keys")
+    );
+    assert_eq!(
+        pw_entry
+            .attributes
+            .get(KWALLET_KEY_ATTR)
+            .map(String::as_str),
+        Some("Chrome Safe Storage")
+    );
+    assert_eq!(
+        pw_entry
+            .attributes
+            .get(KWALLET_ENTRY_TYPE_ATTR)
+            .map(String::as_str),
+        Some("password")
+    );
+    assert!(!format!("{pw_entry:?}").contains("v10-kwallet-secret"));
+
+    let pw_target = secret_entry_to_kwallet_target(&pw_entry);
+    assert_eq!(pw_target.folder, "Chrome Keys");
+    assert_eq!(pw_target.key, "Chrome Safe Storage");
+    assert_eq!(pw_target.entry_type, KWalletEntryType::Password);
+
+    let stream_entry = kwallet_entry_to_secret_entry(
+        "BinaryData",
+        "device-key",
+        KWalletEntryType::Stream,
+        Zeroizing::new(vec![0xff, 0x00, 0xab]),
+    );
+    let stream_target = secret_entry_to_kwallet_target(&stream_entry);
+    assert_eq!(stream_target.folder, "BinaryData");
+    assert_eq!(stream_target.key, "device-key");
+    assert_eq!(stream_target.entry_type, KWalletEntryType::Stream);
+
+    let map_entry = kwallet_entry_to_secret_entry(
+        "Form Data",
+        "login-form",
+        KWalletEntryType::Map,
+        Zeroizing::new(vec![0x00, 0x01, 0x02]),
+    );
+    let map_target = secret_entry_to_kwallet_target(&map_entry);
+    assert_eq!(map_target.entry_type, KWalletEntryType::Map);
+
+    // Entry coming from GNOME Keyring (no KWallet attributes) defaults to Passwords folder.
+    let gnome_entry = SecretEntry {
+        label: "GitLab PAT".to_string(),
+        attributes: BTreeMap::from([("service".to_string(), "gitlab".to_string())]),
+        secret: Zeroizing::new(b"glpat-secret".to_vec()),
+    };
+    let gnome_target = secret_entry_to_kwallet_target(&gnome_entry);
+    assert_eq!(gnome_target.folder, "Passwords");
+    assert_eq!(gnome_target.key, "GitLab PAT");
+    assert_eq!(gnome_target.entry_type, KWalletEntryType::Password);
+
+    let binary_gnome_entry = SecretEntry {
+        label: "Raw Key".to_string(),
+        attributes: BTreeMap::new(),
+        secret: Zeroizing::new(vec![0xfe, 0xff, 0x00]),
+    };
+    assert_eq!(
+        secret_entry_to_kwallet_target(&binary_gnome_entry).entry_type,
+        KWalletEntryType::Stream
+    );
+}
+
+#[test]
+fn regression_enforce_sensitive_permissions_handles_0000_entries_via_fd() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let ssh = home.join(".ssh");
+    let gnupg = home.join(".gnupg");
+    let priv_dir = gnupg.join("private-keys-v1.d");
+    fs::create_dir_all(&ssh).unwrap();
+    fs::create_dir_all(&priv_dir).unwrap();
+
+    let locked_key = ssh.join("id_rsa");
+    fs::write(&locked_key, "SECRET_RSA").unwrap();
+    fs::set_permissions(&locked_key, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let locked_gpg = priv_dir.join("locked.key");
+    fs::write(&locked_gpg, "GPG_SECRET").unwrap();
+    fs::set_permissions(&locked_gpg, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Also place an internal symlink inside .ssh and confirm target file permissions stay governed
+    // by its own rule or untouched when symlinked.
+    let pub_file = ssh.join("id_rsa.pub");
+    fs::write(&pub_file, "PUB").unwrap();
+    fs::set_permissions(&pub_file, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink("id_rsa.pub", ssh.join("internal_alias")).unwrap();
+
+    enforce_sensitive_permissions(home).unwrap();
+
+    assert_eq!(
+        fs::metadata(&locked_key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&locked_gpg).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&pub_file).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    // Even an internal symlink at .ssh itself must be rejected via O_DIRECTORY | O_NOFOLLOW.
+    let home2 = tmp.path().join("home2");
+    fs::create_dir_all(home2.join("real_ssh")).unwrap();
+    fs::set_permissions(home2.join("real_ssh"), fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(home2.join("real_ssh"), home2.join(".ssh")).unwrap();
+    assert!(enforce_sensitive_permissions(&home2).is_err());
+    assert_eq!(
+        fs::metadata(home2.join("real_ssh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+}
+
+#[test]
+fn regression_rewrite_home_paths_rejects_fifo_and_cleanup_rejects_symlink_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fifo_path = tmp.path().join("pipe.conf");
+    nix::unistd::mkfifo(&fifo_path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+
+    // Must not block on FIFO and must reject non-regular file after O_NONBLOCK open.
+    assert!(rewrite_home_paths(&fifo_path, "/home/alice", "/home/bob").is_err());
+
+    let real_dir = tmp.path().join("real_dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::write(real_dir.join("app.lock"), "1").unwrap();
+    let sym_root = tmp.path().join("sym_root");
+    symlink(&real_dir, &sym_root).unwrap();
+
+    assert!(cleanup_lock_files(&sym_root).is_err());
+    assert!(real_dir.join("app.lock").exists());
+}
+
+#[test]
+fn regression_rewrite_home_user_files_retargets_symlinked_config_dirs_before_rewriting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("bob");
+    let dotfiles_ssh = home.join("dotfiles/ssh");
+    let dotfiles_kde = home.join("dotfiles/kde");
+    fs::create_dir_all(&dotfiles_ssh).unwrap();
+    fs::create_dir_all(&dotfiles_kde).unwrap();
+    fs::create_dir_all(home.join(".config")).unwrap();
+
+    let new_home = home.to_str().unwrap();
+    fs::write(
+        dotfiles_ssh.join("config"),
+        "IdentityFile /home/alice/.ssh/id_ed25519\n",
+    )
+    .unwrap();
+    fs::write(
+        dotfiles_kde.join("plasma-appletsrc"),
+        "Image=file:///home/alice/Pictures/wall.png\n",
+    )
+    .unwrap();
+
+    // Both .ssh (directory) and plasma appletsrc (file) are symlinks pointing into old_home.
+    symlink("/home/alice/dotfiles/ssh", home.join(".ssh")).unwrap();
+    symlink(
+        "/home/alice/dotfiles/kde/plasma-appletsrc",
+        home.join(".config/plasma-org.kde.plasma.desktop-appletsrc"),
+    )
+    .unwrap();
+
+    let count = rewrite_home_user_files(&home, "/home/alice", new_home).unwrap();
+    // 2 retargeted symlinks + 2 rewritten target config files.
+    assert_eq!(count, 4);
+
+    assert_eq!(
+        fs::read_link(home.join(".ssh")).unwrap(),
+        home.join("dotfiles/ssh")
+    );
+    assert_eq!(
+        fs::read_link(home.join(".config/plasma-org.kde.plasma.desktop-appletsrc")).unwrap(),
+        home.join("dotfiles/kde/plasma-appletsrc")
+    );
+    assert_eq!(
+        fs::read_to_string(dotfiles_ssh.join("config")).unwrap(),
+        format!("IdentityFile {new_home}/.ssh/id_ed25519\n")
+    );
+    assert_eq!(
+        fs::read_to_string(dotfiles_kde.join("plasma-appletsrc")).unwrap(),
+        format!("Image=file://{new_home}/Pictures/wall.png\n")
+    );
+}
+
+#[tokio::test]
+async fn regression_kwallet_dbus_fallback_exports_and_imports_over_p2p() {
+    #[derive(Clone, Default)]
+    struct MockKWalletState {
+        enabled: bool,
+        open_succeeds: bool,
+        closed_handles: Vec<i32>,
+        folders: HashMap<String, HashMap<String, (i32, Vec<u8>)>>,
+    }
+
+    struct MockKWallet {
+        state: Arc<Mutex<MockKWalletState>>,
+    }
+
+    #[zbus::interface(name = "org.kde.KWallet")]
+    impl MockKWallet {
+        #[zbus(name = "isEnabled")]
+        fn is_enabled(&self) -> bool {
+            self.state.lock().unwrap().enabled
+        }
+
+        #[zbus(name = "networkWallet")]
+        fn network_wallet(&self) -> String {
+            "kdewallet".to_string()
+        }
+
+        #[zbus(name = "open")]
+        fn open(&self, _wallet: &str, _wid: i64, _appid: &str) -> i32 {
+            if self.state.lock().unwrap().open_succeeds {
+                42
+            } else {
+                -1
+            }
+        }
+
+        #[zbus(name = "close")]
+        fn close(&self, handle: i32, _force: bool, _appid: &str) -> i32 {
+            self.state.lock().unwrap().closed_handles.push(handle);
+            0
+        }
+
+        #[zbus(name = "folderList")]
+        fn folder_list(&self, _handle: i32, _appid: &str) -> Vec<String> {
+            let mut folders: Vec<String> =
+                self.state.lock().unwrap().folders.keys().cloned().collect();
+            folders.sort();
+            folders
+        }
+
+        #[zbus(name = "entryList")]
+        fn entry_list(&self, _handle: i32, folder: &str, _appid: &str) -> Vec<String> {
+            let guard = self.state.lock().unwrap();
+            let mut keys: Vec<String> = guard
+                .folders
+                .get(folder)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            keys.sort();
+            keys
+        }
+
+        #[zbus(name = "entryType")]
+        fn entry_type(&self, _handle: i32, folder: &str, key: &str, _appid: &str) -> i32 {
+            self.state
+                .lock()
+                .unwrap()
+                .folders
+                .get(folder)
+                .and_then(|m| m.get(key))
+                .map_or(0, |(kind, _)| *kind)
+        }
+
+        #[zbus(name = "readPassword")]
+        fn read_password(&self, _handle: i32, folder: &str, key: &str, _appid: &str) -> String {
+            let guard = self.state.lock().unwrap();
+            guard
+                .folders
+                .get(folder)
+                .and_then(|m| m.get(key))
+                .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+                .unwrap_or_default()
+        }
+
+        #[zbus(name = "readEntry")]
+        fn read_entry(&self, _handle: i32, folder: &str, key: &str, _appid: &str) -> Vec<u8> {
+            self.state
+                .lock()
+                .unwrap()
+                .folders
+                .get(folder)
+                .and_then(|m| m.get(key))
+                .map(|(_, bytes)| bytes.clone())
+                .unwrap_or_default()
+        }
+
+        #[zbus(name = "readMap")]
+        fn read_map(&self, _handle: i32, folder: &str, key: &str, _appid: &str) -> Vec<u8> {
+            self.read_entry(_handle, folder, key, _appid)
+        }
+
+        #[zbus(name = "hasFolder")]
+        fn has_folder(&self, _handle: i32, folder: &str, _appid: &str) -> bool {
+            self.state.lock().unwrap().folders.contains_key(folder)
+        }
+
+        #[zbus(name = "createFolder")]
+        fn create_folder(&self, _handle: i32, folder: &str, _appid: &str) -> bool {
+            self.state
+                .lock()
+                .unwrap()
+                .folders
+                .entry(folder.to_string())
+                .or_default();
+            true
+        }
+
+        #[zbus(name = "writePassword")]
+        fn write_password(
+            &self,
+            _handle: i32,
+            folder: &str,
+            key: &str,
+            value: &str,
+            _appid: &str,
+        ) -> i32 {
+            self.state
+                .lock()
+                .unwrap()
+                .folders
+                .entry(folder.to_string())
+                .or_default()
+                .insert(key.to_string(), (1, value.as_bytes().to_vec()));
+            0
+        }
+
+        #[zbus(name = "writeEntry")]
+        fn write_entry(
+            &self,
+            _handle: i32,
+            folder: &str,
+            key: &str,
+            value: Vec<u8>,
+            entry_type: i32,
+            _appid: &str,
+        ) -> i32 {
+            self.state
+                .lock()
+                .unwrap()
+                .folders
+                .entry(folder.to_string())
+                .or_default()
+                .insert(key.to_string(), (entry_type, value));
+            0
+        }
+
+        #[zbus(name = "writeMap")]
+        fn write_map(
+            &self,
+            _handle: i32,
+            folder: &str,
+            key: &str,
+            value: Vec<u8>,
+            _appid: &str,
+        ) -> i32 {
+            self.state
+                .lock()
+                .unwrap()
+                .folders
+                .entry(folder.to_string())
+                .or_default()
+                .insert(key.to_string(), (3, value));
+            0
+        }
+    }
+
+    let state = Arc::new(Mutex::new(MockKWalletState {
+        enabled: true,
+        open_succeeds: true,
+        closed_handles: Vec::new(),
+        folders: HashMap::from([(
+            "Chrome Keys".to_string(),
+            HashMap::from([
+                (
+                    "Chrome Safe Storage".to_string(),
+                    (1, b"chrome-pw-123".to_vec()),
+                ),
+                ("RawBlob".to_string(), (2, vec![0xde, 0xad, 0xbe, 0xef])),
+                ("FormMap".to_string(), (3, vec![0x00, 0x01, 0x02])),
+            ]),
+        )]),
+    }));
+
+    let (server_sock, client_sock) = StdUnixStream::pair().unwrap();
+    let guid = zbus::Guid::generate();
+    let server_fut = zbus::connection::Builder::unix_stream(server_sock)
+        .server(guid)
+        .p2p()
+        .serve_at(
+            "/modules/kwalletd6",
+            MockKWallet {
+                state: Arc::clone(&state),
+            },
+        )
+        .build();
+    let client_fut = zbus::connection::Builder::unix_stream(client_sock)
+        .p2p()
+        .build();
+    let (_server_conn, client_conn) = tokio::try_join!(server_fut, client_fut).unwrap();
+
+    let store = SecretServiceStore::from_kwallet_connection(
+        client_conn,
+        "org.kde.kwalletd6",
+        "/modules/kwalletd6",
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.backend(), KeyringBackend::KWallet);
+
+    let exported = store.export_secrets().await.unwrap();
+    assert_eq!(exported.len(), 3);
+    assert!(exported.iter().any(|e| {
+        e.label == "Chrome Keys/Chrome Safe Storage" && e.secret.as_slice() == b"chrome-pw-123"
+    }));
+    assert!(exported.iter().any(
+        |e| e.label == "Chrome Keys/RawBlob" && e.secret.as_slice() == [0xde, 0xad, 0xbe, 0xef]
+    ));
+    assert!(exported
+        .iter()
+        .any(|e| e.label == "Chrome Keys/FormMap" && e.secret.as_slice() == [0x00, 0x01, 0x02]));
+
+    let imported_count = store
+        .import_secrets(&[
+            SecretEntry {
+                label: "Imported Token".to_string(),
+                attributes: BTreeMap::from([("service".to_string(), "gitlab".to_string())]),
+                secret: Zeroizing::new(b"token-xyz".to_vec()),
+            },
+            kwallet_entry_to_secret_entry(
+                "BinaryData",
+                "device-key",
+                KWalletEntryType::Stream,
+                Zeroizing::new(vec![0xaa, 0xbb]),
+            ),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(imported_count, 2);
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(
+            guard
+                .folders
+                .get("Passwords")
+                .and_then(|m| m.get("Imported Token")),
+            Some(&(1, b"token-xyz".to_vec()))
+        );
+        assert_eq!(
+            guard
+                .folders
+                .get("BinaryData")
+                .and_then(|m| m.get("device-key")),
+            Some(&(2, vec![0xaa, 0xbb]))
+        );
+        assert_eq!(guard.closed_handles, vec![42, 42]);
+        drop(guard);
+    }
+
+    // Locked wallet (open() -> -1) must return KeyringError::Locked without taking OS password.
+    state.lock().unwrap().open_succeeds = false;
+    let err = store.export_secrets().await.unwrap_err();
+    assert!(matches!(err, KeyringError::Locked(_)));
 }
 
 #[tokio::test]

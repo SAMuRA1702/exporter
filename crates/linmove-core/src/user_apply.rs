@@ -1,17 +1,22 @@
 //! User-layer post-processor: boundary-aware `$HOME` path rewriting, symlink retargeting,
-//! `.ssh`/`.gnupg` permission hardening, lock-file purge, and desktop cache refresh.
+//! FD-based `.ssh`/`.gnupg` permission hardening, FD-based lock-file purge, and desktop cache refresh.
 
 use std::collections::HashSet;
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nix::fcntl::OFlag;
+use nix::dir::Dir;
+use nix::errno::Errno;
+use nix::fcntl::{openat, AtFlags, OFlag};
+use nix::sys::stat::{fchmod, fchmodat, fstat, fstatat, FchmodatFlags, Mode, SFlag};
+use nix::unistd::{unlinkat, UnlinkatFlags};
 
 use crate::safety::{check_excluded, validate_target_path, ExcludeReason, SafetyError};
 
@@ -21,8 +26,9 @@ static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// strictly at path boundaries (preserving similar prefixes such as `/home/alice2` and
 /// subpaths such as `/mnt/backup/home/alice`).
 ///
-/// Refuses symlinks and non-regular files, preserves original file permissions, and
-/// replaces the file atomically in the same parent directory when modifications occur.
+/// Opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifies the opened descriptor refers
+/// to a regular file (`fstat`), preserves original file permissions, and replaces the file
+/// atomically in the same parent directory when modifications occur.
 pub fn rewrite_home_paths(
     file_path: &Path,
     old_home: &str,
@@ -30,13 +36,21 @@ pub fn rewrite_home_paths(
 ) -> Result<bool, io::Error> {
     let (old_norm, new_norm) = normalize_home_pair(old_home, new_home)?;
 
-    let meta = fs::symlink_metadata(file_path)?;
-    if meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!("refusing to rewrite symlink `{}`", file_path.display()),
-        ));
-    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlag::O_NOFOLLOW.bits() | OFlag::O_NONBLOCK.bits() | OFlag::O_CLOEXEC.bits())
+        .open(file_path)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(Errno::ELOOP as i32) {
+                io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("refusing to rewrite symlink `{}`", file_path.display()),
+                )
+            } else {
+                err
+            }
+        })?;
+    let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -48,10 +62,6 @@ pub fn rewrite_home_paths(
         return Ok(false);
     }
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlag::O_NOFOLLOW.bits())
-        .open(file_path)?;
     let mut raw = Vec::new();
     file.read_to_end(&mut raw)?;
     drop(file);
@@ -68,10 +78,14 @@ pub fn rewrite_home_paths(
     Ok(true)
 }
 
-/// Rewrites `$HOME` references across user desktop/SSH/Plasma configuration files
-/// (`.local/share/applications/*.desktop`, `Desktop/*.desktop`, `.ssh/config`,
-/// `.config/plasma-org.kde.plasma.desktop-appletsrc`) and safely retargets symlinks
-/// under `home_dir` that point into `old_home`.
+/// Retargets symlinks under `home_dir` pointing into `old_home`, then rewrites `$HOME`
+/// references across user desktop/SSH/Plasma configuration files
+/// (`.ssh/config`, `.config/plasma-org.kde.plasma.desktop-appletsrc`,
+/// `.local/share/applications/*.desktop`, `Desktop/*.desktop`).
+///
+/// Running symlink retargeting before targeted config rewriting ensures symlinked
+/// config directories/files (e.g. `.ssh -> /home/alice/dotfiles/ssh`) are retargeted into
+/// `new_home` first and their target files are then rewritten safely.
 pub fn rewrite_home_user_files(
     home_dir: &Path,
     old_home: &str,
@@ -87,6 +101,14 @@ pub fn rewrite_home_user_files(
     }
 
     let mut rewritten_count = 0usize;
+    let mut visited = HashSet::new();
+    rewritten_count += retarget_home_symlinks(
+        &canonical_home,
+        Path::new(""),
+        &old_norm,
+        &new_norm,
+        &mut visited,
+    )?;
 
     for rel_str in [
         ".ssh/config",
@@ -109,51 +131,63 @@ pub fn rewrite_home_user_files(
         )?;
     }
 
-    let mut visited = HashSet::new();
-    rewritten_count += retarget_home_symlinks(
-        &canonical_home,
-        Path::new(""),
-        &old_norm,
-        &new_norm,
-        &mut visited,
-    )?;
-
     Ok(rewritten_count)
 }
 
-/// Enforces strict permissions on `~/.ssh` and `~/.gnupg` without modifying `authorized_keys`
-/// contents and without following symlinks escaping `home_dir`.
+/// Enforces strict permissions on `~/.ssh` and `~/.gnupg` via FD-based directory traversal
+/// (`O_DIRECTORY | O_NOFOLLOW` + `fchmod`) without modifying `authorized_keys` contents and
+/// without following symlinks.
 ///
 /// - `.ssh`, `.gnupg`, and subdirectories: `0700`
 /// - `*.pub`, `known_hosts`, `known_hosts.old` in `.ssh`: `0644`
 /// - private keys, configs, `authorized_keys`, and `.gnupg` files: `0600`
 pub fn enforce_sensitive_permissions(home_dir: &Path) -> Result<(), io::Error> {
-    enforce_sensitive_dir(home_dir, Path::new(".ssh"), true)?;
-    enforce_sensitive_dir(home_dir, Path::new(".gnupg"), false)?;
+    let canonical_home = fs::canonicalize(home_dir)?;
+    let home_fd = Dir::open(
+        &canonical_home,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(nix_to_io_err)?;
+
+    enforce_sensitive_dir(&canonical_home, &home_fd, ".ssh", true)?;
+    enforce_sensitive_dir(&canonical_home, &home_fd, ".gnupg", false)?;
     Ok(())
 }
 
 /// Recursively removes runtime lock files (`SingletonLock`, `SingletonSocket`, `SingletonCookie`,
 /// `LOCK`, `.parentlock`, `steam.pipe`, `steam.pid`, and `*.lock` except dev manifest lockfiles)
-/// under `root` without following directory symlinks.
+/// under `root` via FD-based traversal (`O_DIRECTORY | O_NOFOLLOW` + `unlinkat`) without
+/// following directory symlinks.
 pub fn cleanup_lock_files(root: &Path) -> Result<usize, io::Error> {
-    let root_meta = match fs::symlink_metadata(root) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
+    let root_dir = match Dir::open(
+        root,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(d) => d,
+        Err(Errno::ENOENT) | Err(Errno::ENOTDIR) => {
+            if let Ok(meta) = fs::symlink_metadata(root) {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!("refusing to traverse symlink root `{}`", root.display()),
+                    ));
+                }
+            }
+            return Ok(0);
+        }
+        Err(Errno::ELOOP) => {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("refusing to traverse symlink root `{}`", root.display()),
+            ));
+        }
+        Err(e) => return Err(nix_to_io_err(e)),
     };
-    if root_meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!("refusing to traverse symlink root `{}`", root.display()),
-        ));
-    }
-    if !root_meta.file_type().is_dir() {
-        return Ok(0);
-    }
 
     let mut visited = HashSet::new();
-    cleanup_lock_dir(root, Path::new(""), &mut visited)
+    cleanup_lock_dir_fd(root_dir, Path::new(""), &mut visited)
 }
 
 /// Best-effort non-fatal refresh of desktop application and KDE service caches
@@ -300,17 +334,14 @@ fn atomic_replace_file(
 
     let write_res = (|| -> Result<(), io::Error> {
         tmp.write_all(bytes)?;
+        // Set exact mode on the open FD (fchmod) before sync/rename to bypass umask without TOCTOU.
+        tmp.set_permissions(perms)?;
         tmp.sync_all()?;
         Ok(())
     })();
 
     drop(tmp);
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::set_permissions(&tmp_path, perms) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -353,7 +384,7 @@ fn rewrite_targeted_config_file(
     if meta.file_type().is_symlink() {
         let target = fs::read_link(&raw_candidate)?;
         if is_old_home_symlink_target(&target, old_home) {
-            // Symlink retargeting pass handles and counts this entry safely.
+            // Unretargeted symlink pointing to old_home when old_home == new_home.
             return Ok(0);
         }
         let resolved = validate_target_path(canonical_home, rel_path).map_err(safety_to_io_err)?;
@@ -589,113 +620,281 @@ fn atomic_replace_symlink(link_path: &Path, new_target: &Path) -> Result<(), io:
     Ok(())
 }
 
-fn enforce_sensitive_dir(home_dir: &Path, rel_root: &Path, is_ssh: bool) -> Result<(), io::Error> {
-    let raw_root = home_dir.join(rel_root);
-    match fs::symlink_metadata(&raw_root) {
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    }
+fn enforce_sensitive_dir(
+    canonical_home: &Path,
+    home_fd: &Dir,
+    root_name: &str,
+    is_ssh: bool,
+) -> Result<(), io::Error> {
+    let root_cstr = CString::new(root_name).map_err(|_| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "sensitive dir name contains NUL byte",
+        )
+    })?;
+    let rel_root = Path::new(root_name);
 
-    let resolved_root = validate_target_path(home_dir, rel_root).map_err(safety_to_io_err)?;
-    let meta = match fs::symlink_metadata(&resolved_root) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+    let st = match fstatat(home_fd, root_cstr.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(s) => s,
+        Err(Errno::ENOENT) => return Ok(()),
+        Err(e) => return Err(nix_to_io_err(e)),
     };
-    if !meta.file_type().is_dir() {
+    let ftype = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+    if ftype == SFlag::S_IFLNK {
+        validate_target_path(canonical_home, rel_root).map_err(safety_to_io_err)?;
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("refusing symlink at sensitive directory `{root_name}`"),
+        ));
+    }
+    if ftype != SFlag::S_IFDIR {
         return Ok(());
     }
 
+    validate_target_path(canonical_home, rel_root).map_err(safety_to_io_err)?;
+    let root_dir = open_dir_0700_nofollow(home_fd, root_cstr.as_c_str())?;
     let mut visited = HashSet::new();
-    enforce_dir_recursive(home_dir, &resolved_root, rel_root, is_ssh, &mut visited)
+    enforce_dir_fd_recursive(canonical_home, root_dir, rel_root, is_ssh, &mut visited)
 }
 
-fn enforce_dir_recursive(
-    home_dir: &Path,
-    dir_path: &Path,
+fn open_dir_0700_nofollow(parent: &Dir, name: &CStr) -> Result<Dir, io::Error> {
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    match Dir::openat(parent, name, flags, Mode::empty()) {
+        Ok(dir) => Ok(dir),
+        Err(Errno::ELOOP) => Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "refusing symlink directory during permission hardening",
+        )),
+        Err(Errno::EACCES) => {
+            let st = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(nix_to_io_err)?;
+            let ftype = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+            if ftype == SFlag::S_IFLNK {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "refusing symlink directory during permission hardening",
+                ));
+            }
+            if ftype != SFlag::S_IFDIR {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "expected directory during permission hardening",
+                ));
+            }
+            let mode_0700 = Mode::from_bits_truncate(0o700);
+            fchmodat_nofollow_checked(parent, name, mode_0700, SFlag::S_IFDIR)?;
+            Dir::openat(parent, name, flags, Mode::empty()).map_err(|e| {
+                if e == Errno::ELOOP {
+                    io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "refusing symlink directory during permission hardening",
+                    )
+                } else {
+                    nix_to_io_err(e)
+                }
+            })
+        }
+        Err(e) => Err(nix_to_io_err(e)),
+    }
+}
+
+fn enforce_dir_fd_recursive(
+    canonical_home: &Path,
+    mut dir: Dir,
     rel_dir: &Path,
     is_ssh: bool,
     visited: &mut HashSet<(u64, u64)>,
 ) -> Result<(), io::Error> {
-    let dir_meta = fs::symlink_metadata(dir_path)?;
-    if !dir_meta.file_type().is_dir() || !visited.insert((dir_meta.dev(), dir_meta.ino())) {
+    let dir_st = fstat(&dir).map_err(nix_to_io_err)?;
+    if !visited.insert((dir_st.st_dev, dir_st.st_ino)) {
         return Ok(());
     }
 
-    // Set 0700 before reading entries so owner has traverse/read rights.
-    fs::set_permissions(dir_path, fs::Permissions::from_mode(0o700))?;
+    // Set 0700 directly on the opened directory FD before reading entries.
+    fchmod(&dir, Mode::from_bits_truncate(0o700)).map_err(nix_to_io_err)?;
 
-    for entry in fs::read_dir(dir_path)? {
-        let entry = entry?;
-        let file_name = entry.file_name();
-        let child_rel = rel_dir.join(&file_name);
-        let child_path = entry.path();
-        let child_meta = fs::symlink_metadata(&child_path)?;
+    let names = collect_dir_entry_names(&mut dir)?;
+    for name_cstr in names {
+        let child_os = OsStr::from_bytes(name_cstr.to_bytes());
+        let child_rel = rel_dir.join(child_os);
 
-        if child_meta.file_type().is_symlink() {
-            validate_target_path(home_dir, &child_rel).map_err(safety_to_io_err)?;
+        let st = match fstatat(&dir, name_cstr.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(s) => s,
+            Err(Errno::ENOENT) => continue,
+            Err(e) => return Err(nix_to_io_err(e)),
+        };
+        let ftype = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+
+        if ftype == SFlag::S_IFLNK {
+            validate_target_path(canonical_home, &child_rel).map_err(safety_to_io_err)?;
             continue;
         }
 
-        if child_meta.file_type().is_dir() {
-            enforce_dir_recursive(home_dir, &child_path, &child_rel, is_ssh, visited)?;
-        } else if child_meta.file_type().is_file() {
-            let name = file_name.to_string_lossy();
-            let mode = if name.ends_with(".pub")
-                || (is_ssh && matches!(name.as_ref(), "known_hosts" | "known_hosts.old"))
+        if ftype == SFlag::S_IFDIR {
+            let sub_dir = open_dir_0700_nofollow(&dir, name_cstr.as_c_str())?;
+            enforce_dir_fd_recursive(canonical_home, sub_dir, &child_rel, is_ssh, visited)?;
+        } else if ftype == SFlag::S_IFREG {
+            let name_lossy = child_os.to_string_lossy();
+            let raw_mode = if name_lossy.ends_with(".pub")
+                || (is_ssh && matches!(name_lossy.as_ref(), "known_hosts" | "known_hosts.old"))
             {
                 0o644
             } else {
                 0o600
             };
-            fs::set_permissions(&child_path, fs::Permissions::from_mode(mode))?;
+            fchmod_regular_file_nofollow(
+                &dir,
+                name_cstr.as_c_str(),
+                Mode::from_bits_truncate(raw_mode),
+            )?;
         }
     }
 
     Ok(())
 }
 
-fn cleanup_lock_dir(
-    dir_path: &Path,
+fn fchmod_regular_file_nofollow(
+    dir: &Dir,
+    name: &CStr,
+    target_mode: Mode,
+) -> Result<(), io::Error> {
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    match openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => {
+            let st = fstat(&fd).map_err(nix_to_io_err)?;
+            if (SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT) != SFlag::S_IFREG {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "expected regular file during permission hardening",
+                ));
+            }
+            fchmod(&fd, target_mode).map_err(nix_to_io_err)
+        }
+        Err(Errno::ELOOP) => Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "refusing symlink during permission hardening",
+        )),
+        Err(Errno::EACCES) => {
+            // Handle write-only (0o200) or completely unreadable (0o000) files without following symlinks.
+            let wr_flags =
+                OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+            match openat(dir, name, wr_flags, Mode::empty()) {
+                Ok(fd) => {
+                    let st = fstat(&fd).map_err(nix_to_io_err)?;
+                    if (SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT) != SFlag::S_IFREG {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidInput,
+                            "expected regular file during permission hardening",
+                        ));
+                    }
+                    fchmod(&fd, target_mode).map_err(nix_to_io_err)
+                }
+                Err(Errno::ELOOP) => Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "refusing symlink during permission hardening",
+                )),
+                Err(Errno::EACCES) => {
+                    fchmodat_nofollow_checked(dir, name, target_mode, SFlag::S_IFREG)
+                }
+                Err(e) => Err(nix_to_io_err(e)),
+            }
+        }
+        Err(e) => Err(nix_to_io_err(e)),
+    }
+}
+
+fn fchmodat_nofollow_checked(
+    dir: &Dir,
+    name: &CStr,
+    mode: Mode,
+    expected_type: SFlag,
+) -> Result<(), io::Error> {
+    match fchmodat(dir, name, mode, FchmodatFlags::NoFollowSymlink) {
+        Ok(()) => Ok(()),
+        Err(Errno::EOPNOTSUPP) => {
+            // Fallback for older kernels lacking fchmodat2(AT_SYMLINK_NOFOLLOW) on 0o000 entries.
+            let st = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(nix_to_io_err)?;
+            let ftype = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+            if ftype == SFlag::S_IFLNK || ftype != expected_type {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "refusing unsafe or symlink target during permission hardening",
+                ));
+            }
+            fchmodat(dir, name, mode, FchmodatFlags::FollowSymlink).map_err(nix_to_io_err)
+        }
+        Err(e) => Err(nix_to_io_err(e)),
+    }
+}
+
+fn cleanup_lock_dir_fd(
+    mut dir: Dir,
     rel_dir: &Path,
     visited: &mut HashSet<(u64, u64)>,
 ) -> Result<usize, io::Error> {
-    let dir_meta = fs::symlink_metadata(dir_path)?;
-    if !dir_meta.file_type().is_dir() || !visited.insert((dir_meta.dev(), dir_meta.ino())) {
+    let dir_st = fstat(&dir).map_err(nix_to_io_err)?;
+    if !visited.insert((dir_st.st_dev, dir_st.st_ino)) {
         return Ok(0);
     }
 
+    let names = collect_dir_entry_names(&mut dir)?;
     let mut removed = 0usize;
-    for entry in fs::read_dir(dir_path)? {
-        let entry = entry?;
-        let child_name = entry.file_name();
-        let child_rel = rel_dir.join(&child_name);
-        let child_path = entry.path();
 
-        let child_meta = match fs::symlink_metadata(&child_path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+    for name_cstr in names {
+        let child_rel = rel_dir.join(OsStr::from_bytes(name_cstr.to_bytes()));
+        let st = match fstatat(&dir, name_cstr.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(s) => s,
+            Err(Errno::ENOENT) => continue,
+            Err(e) => return Err(nix_to_io_err(e)),
         };
+        let ftype = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
 
-        if child_meta.file_type().is_symlink() {
+        if ftype == SFlag::S_IFLNK {
             if check_excluded(&child_rel) == Some(ExcludeReason::LockFile) {
-                fs::remove_file(&child_path)?;
+                unlinkat(&dir, name_cstr.as_c_str(), UnlinkatFlags::NoRemoveDir)
+                    .map_err(nix_to_io_err)?;
                 removed += 1;
             }
             continue;
         }
 
-        if child_meta.file_type().is_dir() {
-            removed += cleanup_lock_dir(&child_path, &child_rel, visited)?;
+        if ftype == SFlag::S_IFDIR {
+            match Dir::openat(
+                &dir,
+                name_cstr.as_c_str(),
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(sub_dir) => {
+                    removed += cleanup_lock_dir_fd(sub_dir, &child_rel, visited)?;
+                }
+                Err(Errno::ENOENT) | Err(Errno::ENOTDIR) | Err(Errno::ELOOP) => continue,
+                Err(e) => return Err(nix_to_io_err(e)),
+            }
         } else if check_excluded(&child_rel) == Some(ExcludeReason::LockFile) {
-            fs::remove_file(&child_path)?;
+            unlinkat(&dir, name_cstr.as_c_str(), UnlinkatFlags::NoRemoveDir)
+                .map_err(nix_to_io_err)?;
             removed += 1;
         }
     }
 
     Ok(removed)
+}
+
+fn collect_dir_entry_names(dir: &mut Dir) -> Result<Vec<CString>, io::Error> {
+    let mut names = Vec::new();
+    for entry_res in dir.iter() {
+        let entry = entry_res.map_err(nix_to_io_err)?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(entry.file_name().to_owned());
+    }
+    Ok(names)
+}
+
+fn nix_to_io_err(err: Errno) -> io::Error {
+    io::Error::from_raw_os_error(err as i32)
 }
 
 fn find_executable_in_path(bin_name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {

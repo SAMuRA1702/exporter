@@ -13,7 +13,7 @@ async-trait = "0.1"
 blake3 = "1"
 getrandom = "0.4"
 mdns-sd = "0.23"
-nix = { version = "0.32", features = ["fs"] }
+nix = { version = "0.32", features = ["dir", "fs"] }
 oo7 = { version = "0.7", default-features = false, features = ["tokio", "native_crypto"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -32,4 +32,6 @@ zstd = "0.14"
 
 [dev-dependencies]
 linmove-core = { path = ".", features = ["test-helpers"] }
+nix = { version = "0.32", features = ["fs"] }
 tempfile = "3"
+zbus = { version = "6", default-features = false, features = ["p2p", "tokio"] }
