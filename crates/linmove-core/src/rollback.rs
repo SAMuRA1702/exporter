@@ -543,16 +543,21 @@ where
                 MAX_DCONF_SNAPSHOT_BYTES,
             ) {
                 Ok(snapshot_bytes) => {
-                    if !dry_run {
+                    if dry_run {
+                        report.dconf_restored = true;
+                    } else {
                         let args = vec!["load".to_string(), "/".to_string()];
-                        run_cmd("dconf", &args, Some(&snapshot_bytes)).map_err(|reason| {
-                            RollbackError::CommandFailed {
-                                command: "dconf load /".to_string(),
-                                reason,
+                        match run_cmd("dconf", &args, Some(&snapshot_bytes)) {
+                            Ok(()) => report.dconf_restored = true,
+                            Err(reason) => {
+                                report.dconf_restored = false;
+                                report.warnings.push(format!(
+                                    "failed to restore GNOME dconf snapshot `{}` via `dconf load /`: {reason}",
+                                    dconf.display
+                                ));
                             }
-                        })?;
+                        }
                     }
-                    report.dconf_restored = true;
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     report.warnings.push(format!(
@@ -580,21 +585,26 @@ where
         }
     }
 
-    // Uninstall session-installed Flatpaks via argv-only invocation.
+    // Uninstall session-installed Flatpaks via argv-only invocation, continuing on per-app failure.
     for app_id in flatpaks {
-        if !dry_run {
-            let args = vec![
-                "uninstall".to_string(),
-                "-y".to_string(),
-                "--".to_string(),
-                app_id.clone(),
-            ];
-            run_cmd("flatpak", &args, None).map_err(|reason| RollbackError::CommandFailed {
-                command: format!("flatpak {}", args.join(" ")),
-                reason,
-            })?;
+        if dry_run {
+            report.uninstalled_flatpaks.push(app_id);
+            continue;
         }
-        report.uninstalled_flatpaks.push(app_id);
+        let args = vec![
+            "uninstall".to_string(),
+            "-y".to_string(),
+            "--".to_string(),
+            app_id.clone(),
+        ];
+        match run_cmd("flatpak", &args, None) {
+            Ok(()) => report.uninstalled_flatpaks.push(app_id),
+            Err(reason) => {
+                report.warnings.push(format!(
+                    "failed to uninstall Flatpak `{app_id}` (may already be removed): {reason}"
+                ));
+            }
+        }
     }
 
     Ok(report)
@@ -662,21 +672,36 @@ pub fn write_appimage_rollback_script(
          HELPER={quoted_helper}\n\
          SYS_JOURNAL={quoted_sys_journal}\n\
          SYS_BACKUP={quoted_sys_backup}\n\n\
-         if [ ! -x \"$APPIMAGE\" ]; then\n\
+         USER_RC=0\n\
+         if [ -x \"$APPIMAGE\" ]; then\n\
+           echo \"LinMove: rolling back user layer for session {session_id}...\"\n\
+           \"$APPIMAGE\" rollback --session {session_id} || USER_RC=$?\n\
+           if [ \"$USER_RC\" -ne 0 ]; then\n\
+             echo \"LinMove: user-layer rollback returned exit code $USER_RC; continuing to system rollback.\" >&2\n\
+           fi\n\
+         else\n\
            echo \"LinMove: AppImage not found or not executable: $APPIMAGE\" >&2\n\
-           exit 1\n\
+           USER_RC=1\n\
          fi\n\n\
-         echo \"LinMove: rolling back user layer for session {session_id}...\"\n\
-         \"$APPIMAGE\" rollback --session {session_id}\n\n\
+         SYS_RC=0\n\
          if [ -f \"$SYS_JOURNAL\" ]; then\n\
            if [ -x \"$HELPER\" ]; then\n\
              echo \"LinMove: rolling back system layer via sudo $HELPER --rollback {session_id}...\"\n\
-             sudo \"$HELPER\" --rollback {session_id}\n\
+             sudo \"$HELPER\" --rollback {session_id} || SYS_RC=$?\n\
+             if [ \"$SYS_RC\" -ne 0 ]; then\n\
+               echo \"LinMove: system-layer rollback failed with exit code $SYS_RC.\" >&2\n\
+             fi\n\
            else\n\
              echo \"LinMove: system journal detected at $SYS_JOURNAL, but $HELPER is not installed.\" >&2\n\
              echo \"LinMove: inspect $SYS_JOURNAL and restore backups from $SYS_BACKUP with sudo.\" >&2\n\
-             exit 1\n\
+             SYS_RC=1\n\
            fi\n\
+         fi\n\n\
+         if [ \"$USER_RC\" -ne 0 ]; then\n\
+           exit \"$USER_RC\"\n\
+         fi\n\
+         if [ \"$SYS_RC\" -ne 0 ]; then\n\
+           exit \"$SYS_RC\"\n\
          fi\n\n\
          echo \"LinMove: rollback complete for session {session_id}.\"\n"
     );

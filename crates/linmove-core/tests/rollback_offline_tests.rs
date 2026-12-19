@@ -512,3 +512,150 @@ fn check_internet_reachable_detects_open_and_closed_loopback_ports() {
     ));
     assert!(!check_internet_reachable(&[], Duration::from_millis(100)));
 }
+
+#[test]
+fn regression_dconf_failure_in_tty_warns_and_still_uninstalls_flatpaks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dconf_snap = home.join(".linmove-backup/sess-tty/dconf.dump");
+    fs::create_dir_all(dconf_snap.parent().unwrap()).unwrap();
+    fs::write(&dconf_snap, "[org/gnome/desktop/interface]\n").unwrap();
+
+    let mut journal = make_journal("sess-tty", 1_700_000_030, home);
+    journal.dconf_snapshot_path = Some(dconf_snap.to_string_lossy().into_owned());
+    journal.installed_flatpaks = vec![
+        "org.mozilla.firefox".to_string(),
+        "org.telegram.desktop".to_string(),
+    ];
+
+    let mut calls = Vec::new();
+    let report = rollback_user_layer_with(&journal, false, |prog, args, _| {
+        calls.push((prog.to_string(), args.to_vec()));
+        if prog == "dconf" {
+            return Err("cannot autolaunch D-Bus without X11 $DISPLAY".to_string());
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(!report.dconf_restored);
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("dconf"));
+    assert_eq!(
+        report.uninstalled_flatpaks,
+        vec!["org.mozilla.firefox", "org.telegram.desktop"]
+    );
+    assert_eq!(calls.len(), 3);
+}
+
+#[test]
+fn regression_missing_flatpak_warns_and_continues_remaining_uninstalls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut journal = make_journal("sess-fp-partial", 1_700_000_040, tmp.path());
+    journal.installed_flatpaks = vec![
+        "org.already.Removed".to_string(),
+        "org.telegram.desktop".to_string(),
+    ];
+
+    let mut attempted = Vec::new();
+    let report = rollback_user_layer_with(&journal, false, |prog, args, _| {
+        assert_eq!(prog, "flatpak");
+        attempted.push(args.last().unwrap().clone());
+        if args.last().map(String::as_str) == Some("org.already.Removed") {
+            return Err("error: No installed refs found for 'org.already.Removed'".to_string());
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(
+        attempted,
+        vec!["org.already.Removed", "org.telegram.desktop"]
+    );
+    assert_eq!(report.uninstalled_flatpaks, vec!["org.telegram.desktop"]);
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("org.already.Removed"));
+}
+
+#[test]
+fn regression_appimage_rollback_script_runs_system_rollback_when_user_layer_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let fake_bin = tmp.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+
+    let fake_appimage = tmp.path().join("LinMove.AppImage");
+    fs::write(&fake_appimage, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+    fs::set_permissions(&fake_appimage, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let fake_journal = tmp.path().join("sys-sess-77.json");
+    fs::write(&fake_journal, "{}\n").unwrap();
+
+    let marker = tmp.path().join("helper-called.txt");
+    let fake_helper = tmp.path().join("linmove-helper");
+    fs::write(
+        &fake_helper,
+        format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" > '{}'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let fake_sudo = fake_bin.join("sudo");
+    fs::write(&fake_sudo, "#!/usr/bin/env bash\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&fake_sudo, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let script = write_appimage_rollback_script(&home, &fake_appimage, "sess-77").unwrap();
+    let syntax = std::process::Command::new("bash")
+        .arg("-n")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        syntax.status.success(),
+        "bash -n failed: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    let body = fs::read_to_string(&script).unwrap();
+    assert!(body.contains("USER_RC=0"));
+    assert!(body.contains("|| USER_RC=$?"));
+    assert!(body.contains("sudo \"$HELPER\" --rollback sess-77"));
+
+    // Rewrite only the root-owned paths to temp fixtures and execute the real script flow.
+    let test_script_body = body
+        .replace(
+            "/usr/libexec/linmove-helper",
+            &fake_helper.to_string_lossy(),
+        )
+        .replace(
+            "/var/lib/linmove/transactions/sess-77.json",
+            &fake_journal.to_string_lossy(),
+        );
+    let test_script = tmp.path().join("run-rollback.sh");
+    fs::write(&test_script, test_script_body).unwrap();
+    fs::set_permissions(&test_script, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = std::process::Command::new("bash")
+        .arg(&test_script)
+        .env("PATH", path_env)
+        .output()
+        .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit when user-layer rollback failed"
+    );
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap().trim(),
+        "--rollback sess-77"
+    );
+}
