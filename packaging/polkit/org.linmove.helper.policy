@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>LinMove</vendor>
+  <vendor_url>https://github.com/linmove/linmove</vendor_url>
+
+  <action id="org.linmove.helper.exec">
+    <description>Run LinMove privileged system migration helper</description>
+    <description xml:lang="ru">Выполнение привилегированных системных операций LinMove</description>
+    <message>Authentication is required to apply or roll back LinMove system changes (packages, /etc/hosts, printers, groups, and GPU drivers).</message>
+    <message xml:lang="ru">Требуется аутентификация администратора для применения или отката системных изменений LinMove (пакеты, /etc/hosts, принтеры, группы и драйверы GPU).</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/linmove-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">false</annotate>
+  </action>
+</policyconfig>

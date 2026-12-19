@@ -587,6 +587,10 @@ name = "linmove-helper"
 version = "0.1.0"
 dependencies = [
  "linmove-core",
+ "nix",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

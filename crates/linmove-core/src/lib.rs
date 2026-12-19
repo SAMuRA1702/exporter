@@ -10,6 +10,7 @@ pub mod hardware;
 pub mod keyring;
 pub mod model;
 pub mod os_adapter;
+pub mod privileged;
 pub mod safety;
 pub mod transfer;
 pub mod user_apply;
