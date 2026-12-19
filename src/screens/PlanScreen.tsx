@@ -28,6 +28,7 @@ import {
   type MigrationPlan,
   type RunningAppWarning,
   type SpaceRequirement,
+  type TransferItem,
 } from "../api/tauri";
 import { useI18n } from "../i18n";
 import { useWizardStore } from "../store/wizardStore";
@@ -38,6 +39,25 @@ function hostEntryKey(entry: HostEntry): string {
 
 function printerKey(printer: CupsPrinter): string {
   return `${printer.name}\0${printer.uri}`;
+}
+
+// Mirrors crates/linmove-core/src/diff.rs::is_covered_by_items so we never
+// double-subtract AppImages whose bytes are already counted via a parent dir.
+function isCoveredByItems(
+  appPath: string,
+  items: readonly TransferItem[],
+): boolean {
+  const normalizedTarget = appPath.replace(/\/+$/, "");
+  return items.some((item) => {
+    const normalizedItem = item.rel_path.replace(/\/+$/, "");
+    if (normalizedTarget === normalizedItem) {
+      return true;
+    }
+    if (!item.is_dir || normalizedItem.length === 0) {
+      return false;
+    }
+    return normalizedTarget.startsWith(`${normalizedItem}/`);
+  });
 }
 
 function AccordionSection({
@@ -587,14 +607,31 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
       selectedItemPaths.has(item.rel_path) ? sum : sum + item.size_bytes,
     0,
   );
+  const deselectedFlatpakBytes = plan.flatpaks.reduce(
+    (sum, app) =>
+      selectedFlatpaks.has(app.id) ? sum : sum + app.data_bytes,
+    0,
+  );
+  const deselectedAppImageBytes = plan.appimages.reduce(
+    (sum, app) =>
+      !isCoveredByItems(app.path, plan.items) && !selectedAppImages.has(app.path)
+        ? sum + app.size_bytes
+        : sum,
+    0,
+  );
   const selectedHeavyBytes = plan.heavy_flatpaks.reduce(
     (sum, app) =>
       selectedHeavyFlatpaks.has(app.id) ? sum + app.data_bytes : sum,
     0,
   );
   const effectiveSelectedBytes =
-    Math.max(0, plan.total_selected_bytes - deselectedItemBytes) +
-    selectedHeavyBytes;
+    Math.max(
+      0,
+      plan.total_selected_bytes -
+        deselectedItemBytes -
+        deselectedFlatpakBytes -
+        deselectedAppImageBytes,
+    ) + selectedHeavyBytes;
 
   const spaceReq = calculateSpaceRequirement(
     effectiveSelectedBytes,
@@ -710,16 +747,6 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
 
   const receiverName =
     selectedPeer?.hostname ?? plan.receiver_username ?? "Receiver";
-
-  const hasSystemTweaks =
-    plan.system_ops.hosts_entries.length > 0 ||
-    plan.system_ops.cups_printers.length > 0 ||
-    plan.system_ops.wifi_powersave_disable ||
-    plan.system_ops.dns_servers.length > 0 ||
-    plan.system_ops.add_groups.length > 0 ||
-    plan.system_ops.enable_ntsync ||
-    plan.system_ops.set_vm_max_map_count ||
-    plan.hardware_recommendations.length > 0;
 
   return (
     <section className="screen" data-testid="plan-screen">
@@ -1193,10 +1220,6 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
           </span>
         }
       >
-        {!hasSystemTweaks && (
-          <div className="muted-box">{t("plan.emptyCategory")}</div>
-        )}
-
         {/* /etc/hosts diff */}
         <div className="plan-subsection">
           <h3 className="plan-subsection-title">{t("plan.cat.system.hosts")}</h3>
@@ -1280,103 +1303,90 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
         )}
 
         {/* Network tweaks */}
-        {(plan.system_ops.wifi_powersave_disable ||
-          plan.system_ops.dns_servers.length > 0) && (
-          <div className="plan-subsection">
-            <h3 className="plan-subsection-title">
-              {t("plan.cat.system.network")}
-            </h3>
-            <div className="check-list">
-              {plan.system_ops.wifi_powersave_disable && (
-                <label className="check-row">
-                  <span className="check-row-left">
-                    <input
-                      type="checkbox"
-                      checked={wifiPowersaveDisable}
-                      onChange={(ev) =>
-                        setWifiPowersaveDisable(ev.target.checked)
-                      }
-                    />
-                    <span className="check-row-name">
-                      {t("plan.cat.system.wifiPowersave")}
-                    </span>
+        <div className="plan-subsection">
+          <h3 className="plan-subsection-title">
+            {t("plan.cat.system.network")}
+          </h3>
+          <div className="check-list">
+            <label className="check-row">
+              <span className="check-row-left">
+                <input
+                  type="checkbox"
+                  checked={wifiPowersaveDisable}
+                  onChange={(ev) =>
+                    setWifiPowersaveDisable(ev.target.checked)
+                  }
+                />
+                <span className="check-row-name">
+                  {t("plan.cat.system.wifiPowersave")}
+                </span>
+              </span>
+            </label>
+            {plan.system_ops.dns_servers.length > 0 && (
+              <label className="check-row">
+                <span className="check-row-left">
+                  <input
+                    type="checkbox"
+                    checked={includeDns}
+                    onChange={(ev) => setIncludeDns(ev.target.checked)}
+                  />
+                  <span className="check-row-name mono">
+                    {t("plan.cat.system.dns", {
+                      servers: plan.system_ops.dns_servers.join(", "),
+                    })}
                   </span>
-                </label>
-              )}
-              {plan.system_ops.dns_servers.length > 0 && (
-                <label className="check-row">
-                  <span className="check-row-left">
-                    <input
-                      type="checkbox"
-                      checked={includeDns}
-                      onChange={(ev) => setIncludeDns(ev.target.checked)}
-                    />
-                    <span className="check-row-name mono">
-                      {t("plan.cat.system.dns", {
-                        servers: plan.system_ops.dns_servers.join(", "),
-                      })}
-                    </span>
-                  </span>
-                </label>
-              )}
-            </div>
+                </span>
+              </label>
+            )}
           </div>
-        )}
+        </div>
 
         {/* Groups & kernel tweaks */}
-        {(plan.system_ops.add_groups.length > 0 ||
-          plan.system_ops.enable_ntsync ||
-          plan.system_ops.set_vm_max_map_count) && (
-          <div className="plan-subsection">
-            <h3 className="plan-subsection-title">
-              {t("plan.cat.system.groupsKernel")}
-            </h3>
-            <div className="check-list">
-              {plan.system_ops.add_groups.map((group) => (
-                <label key={group} className="check-row">
-                  <span className="check-row-left">
-                    <input
-                      type="checkbox"
-                      checked={selectedGroups.has(group)}
-                      onChange={() => toggleInSet(setSelectedGroups, group)}
-                    />
-                    <span className="check-row-name">
-                      {t("plan.cat.system.groupItem", { group })}
-                    </span>
+        <div className="plan-subsection">
+          <h3 className="plan-subsection-title">
+            {t("plan.cat.system.groupsKernel")}
+          </h3>
+          <div className="check-list">
+            {plan.system_ops.add_groups.map((group) => (
+              <label key={group} className="check-row">
+                <span className="check-row-left">
+                  <input
+                    type="checkbox"
+                    checked={selectedGroups.has(group)}
+                    onChange={() => toggleInSet(setSelectedGroups, group)}
+                  />
+                  <span className="check-row-name">
+                    {t("plan.cat.system.groupItem", { group })}
                   </span>
-                </label>
-              ))}
-              {plan.system_ops.enable_ntsync && (
-                <label className="check-row">
-                  <span className="check-row-left">
-                    <input
-                      type="checkbox"
-                      checked={enableNtsync}
-                      onChange={(ev) => setEnableNtsync(ev.target.checked)}
-                    />
-                    <span className="check-row-name">
-                      {t("plan.cat.system.ntsync")}
-                    </span>
-                  </span>
-                </label>
-              )}
-              {plan.system_ops.set_vm_max_map_count && (
-                <label className="check-row">
-                  <span className="check-row-left">
-                    <input
-                      type="checkbox"
-                      checked={setVmMaxMapCount}
-                      onChange={(ev) => setSetVmMaxMapCount(ev.target.checked)}
-                    />
-                    <span className="check-row-name">
-                      {t("plan.cat.system.vmMaxMap")}
-                    </span>
-                  </span>
-                </label>
-              )}
-            </div>
+                </span>
+              </label>
+            ))}
+            <label className="check-row">
+              <span className="check-row-left">
+                <input
+                  type="checkbox"
+                  checked={enableNtsync}
+                  onChange={(ev) => setEnableNtsync(ev.target.checked)}
+                />
+                <span className="check-row-name">
+                  {t("plan.cat.system.ntsync")}
+                </span>
+              </span>
+            </label>
+            <label className="check-row">
+              <span className="check-row-left">
+                <input
+                  type="checkbox"
+                  checked={setVmMaxMapCount}
+                  onChange={(ev) => setSetVmMaxMapCount(ev.target.checked)}
+                />
+                <span className="check-row-name">
+                  {t("plan.cat.system.vmMaxMap")}
+                </span>
+              </span>
+            </label>
           </div>
-        )}
+        </div>
 
         {/* Hardware Advisor cards */}
         {plan.hardware_recommendations.length > 0 && (

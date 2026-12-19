@@ -88,6 +88,8 @@ export function SummaryScreen() {
     setRollbackBusy(dryRun ? "dry" : "full");
     try {
       await rollbackSession(sessionId, dryRun);
+    } catch {
+      // Error banner is already populated by wizardStore.rollbackSession.
     } finally {
       setRollbackBusy(null);
     }

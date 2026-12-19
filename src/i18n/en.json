@@ -162,7 +162,7 @@
   "plan.cat.system.groupsKernel": "User groups and kernel tweaks",
   "plan.cat.system.groupItem": "Add user to {group} group",
   "plan.cat.system.ntsync": "Enable ntsync kernel module (gaming / Wine)",
-  "plan.cat.system.vmMaxMap": "Increase vm.max_map_count for games and containers",
+  "plan.cat.system.vmMaxMap": "Increase vm.max_map_count = 1048576 for games and containers",
   "plan.cat.system.advisor": "Hardware & GPU driver advisor",
   "plan.cat.system.advisorToggle": "Install {hint} driver (opt-in)",
   "plan.cat.system.advisorActive": "Active driver: {driver}",

@@ -749,4 +749,185 @@ describe("Screen 5: Summary, Verification Checklist & Rollback", () => {
     ).toBeInTheDocument();
     expect(within(rollbackReport).getByText(/linmove-rollback\.sh/)).toBeInTheDocument();
   });
+
+  test("handles rollbackSession rejection without unhandled promise rejection", async () => {
+    const user = userEvent.setup();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (event: PromiseRejectionEvent): void => {
+      unhandled.push(event.reason);
+    };
+    window.addEventListener("unhandledrejection", onUnhandled);
+
+    try {
+      const harness = createMockApi(makeInitialState(), {
+        rollbackSession: vi.fn(async () => {
+          throw new Error("Journal missing for sess-plan-42");
+        }),
+      });
+
+      render(<App api={harness.api} />);
+      await navigateSenderToPlan(user, harness, 100);
+      await user.click(screen.getByRole("button", { name: /Начать переезд/i }));
+      await screen.findByTestId("transfer-screen");
+
+      act(() => {
+        harness.emitTransferDone({
+          session_id: "sess-plan-42",
+          role: "sender",
+          success: true,
+          summary: {
+            session_id: "sess-plan-42",
+            files_transferred: 10,
+            files_skipped_resumed: 0,
+            files_excluded: 0,
+            bytes_total: 100 * MIB,
+            bytes_transferred: 100 * MIB,
+            chunks_sent_or_received: 4,
+            discarded_stale_checkpoints: 0,
+            backups: [],
+            checkpoint_path: "/home/oldalex/.local/state/linmove/checkpoint.json",
+          },
+          keyring_entries: 0,
+          queued_online: false,
+          rollback_script_path: null,
+          error: null,
+        });
+      });
+
+      await screen.findByTestId("summary-screen");
+      const rollbackBtn = screen.getByRole("button", {
+        name: /Откатить этот переезд/i,
+      });
+      await user.click(rollbackBtn);
+
+      expect(
+        await screen.findByText("Journal missing for sess-plan-42"),
+      ).toBeInTheDocument();
+      expect(rollbackBtn).toBeEnabled();
+
+      // Let microtasks flush so any unhandled rejection would be reported.
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      window.removeEventListener("unhandledrejection", onUnhandled);
+    }
+  });
+});
+
+describe("Round 1 Review Regressions", () => {
+  test("unchecking normal Flatpak and uncovered AppImage recalculates space without double-subtracting covered AppImage", async () => {
+    const user = userEvent.setup();
+    // items (Applications: 2 GiB) + flatpak (2 GiB) + uncovered AppImage (2 GiB) = 6 GiB
+    // covered AppImage (Applications/Covered.AppImage: 1 GiB) is already inside Applications so NOT added separately.
+    // backup = 1 GiB, reserve = max(5%, 2 GiB) = 2 GiB => required = 9 GiB > free 7 GiB.
+    const plan = makeRichPlan({
+      items: [
+        {
+          rel_path: "Applications",
+          size_bytes: 2 * GIB,
+          is_dir: true,
+          category: "files",
+        },
+      ],
+      flatpaks: [
+        {
+          id: "org.gimp.GIMP",
+          scope: "user",
+          data_bytes: 2 * GIB,
+        },
+      ],
+      heavy_flatpaks: [],
+      appimages: [
+        {
+          name: "CoveredTool",
+          path: "Applications/Covered.AppImage",
+          desktop_entry: null,
+          size_bytes: 1 * GIB,
+        },
+        {
+          name: "StandaloneTool",
+          path: "opt/Standalone.AppImage",
+          desktop_entry: null,
+          size_bytes: 2 * GIB,
+        },
+      ],
+      total_selected_bytes: 6 * GIB,
+      backup_estimate_bytes: 1 * GIB,
+    });
+    const harness = createMockApi(makeInitialState(), {
+      getMigrationPlan: vi.fn(async () => plan),
+    });
+
+    render(<App api={harness.api} />);
+    await navigateSenderToPlan(user, harness, 7);
+
+    const startBtn = screen.getByRole("button", { name: /Начать переезд/i });
+    expect(startBtn).toBeDisabled();
+
+    // Unchecking the covered AppImage must NOT reduce total_selected_bytes (no double subtraction).
+    await user.click(screen.getByRole("checkbox", { name: /CoveredTool/i }));
+    expect(startBtn).toBeDisabled();
+
+    // Unchecking the 2 GiB Flatpak drops selected to 4 GiB => required = 4 + 1 + 2 = 7 GiB (fits 7 GiB).
+    await user.click(screen.getByRole("checkbox", { name: /org\.gimp\.GIMP/i }));
+    expect(startBtn).toBeEnabled();
+
+    // Unchecking the 2 GiB uncovered AppImage drops selected further to 2 GiB.
+    await user.click(screen.getByRole("checkbox", { name: /StandaloneTool/i }));
+    await user.click(startBtn);
+
+    await waitFor(() => {
+      expect(harness.api.submitPlanToReceiver).toHaveBeenCalledTimes(1);
+    });
+    const submitted = vi.mocked(harness.api.submitPlanToReceiver).mock.calls[0]?.[0];
+    expect(submitted?.total_selected_bytes).toBe(2 * GIB);
+  });
+
+  test("always renders opt-in checkboxes for wifi_powersave_disable, enable_ntsync, and set_vm_max_map_count even when initialized false", async () => {
+    const user = userEvent.setup();
+    const base = makeRichPlan();
+    const plan = makeRichPlan({
+      system_ops: {
+        ...base.system_ops,
+        wifi_powersave_disable: false,
+        enable_ntsync: false,
+        set_vm_max_map_count: false,
+      },
+    });
+    const harness = createMockApi(makeInitialState(), {
+      getMigrationPlan: vi.fn(async () => plan),
+    });
+
+    render(<App api={harness.api} />);
+    await navigateSenderToPlan(user, harness, 100);
+
+    const wifiCheckbox = screen.getByRole("checkbox", {
+      name: /wifi\.powersave = 2/i,
+    });
+    const ntsyncCheckbox = screen.getByRole("checkbox", {
+      name: /ntsync/i,
+    });
+    const vmMaxMapCheckbox = screen.getByRole("checkbox", {
+      name: /vm\.max_map_count = 1048576/i,
+    });
+
+    expect(wifiCheckbox).not.toBeChecked();
+    expect(ntsyncCheckbox).not.toBeChecked();
+    expect(vmMaxMapCheckbox).not.toBeChecked();
+
+    await user.click(wifiCheckbox);
+    await user.click(ntsyncCheckbox);
+    await user.click(vmMaxMapCheckbox);
+
+    await user.click(screen.getByRole("button", { name: /Начать переезд/i }));
+    await waitFor(() => {
+      expect(harness.api.submitPlanToReceiver).toHaveBeenCalledTimes(1);
+    });
+    const submitted = vi.mocked(harness.api.submitPlanToReceiver).mock.calls[0]?.[0];
+    expect(submitted?.system_ops.wifi_powersave_disable).toBe(true);
+    expect(submitted?.system_ops.enable_ntsync).toBe(true);
+    expect(submitted?.system_ops.set_vm_max_map_count).toBe(true);
+  });
 });

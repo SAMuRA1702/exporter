@@ -162,7 +162,7 @@
   "plan.cat.system.groupsKernel": "Группы пользователя и параметры ядра",
   "plan.cat.system.groupItem": "Добавить пользователя в группу {group}",
   "plan.cat.system.ntsync": "Включить модуль ядра ntsync (игры / Wine)",
-  "plan.cat.system.vmMaxMap": "Повысить vm.max_map_count для игр и контейнеров",
+  "plan.cat.system.vmMaxMap": "Повысить vm.max_map_count = 1048576 для игр и контейнеров",
   "plan.cat.system.advisor": "Советник по оборудованию и драйверам GPU",
   "plan.cat.system.advisorToggle": "Установить драйвер {hint} (opt-in)",
   "plan.cat.system.advisorActive": "Текущий драйвер: {driver}",
