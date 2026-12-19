@@ -806,3 +806,42 @@ fn regression_cups_deduplicates_duplicate_printer_names() {
         .count();
     assert_eq!(add_calls, 1);
 }
+
+#[test]
+fn regression_dpkg_query_nvidia_handles_exit_1_partial_glob_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = make_paths(tmp.path());
+    fs::create_dir_all(paths.etc_root.join("modprobe.d")).unwrap();
+
+    let exec = RecordingExecutor::new(&["ubuntu-drivers", "dpkg-query", "update-initramfs"]);
+    // Pre-install: nothing matched -> dpkg-query exits 1 with empty stdout
+    exec.with_output("dpkg-query", "", false);
+    // Post-install: nvidia-driver-550 + libnvidia-gl-550 matched, xserver-xorg-video-nvidia* did not
+    // -> dpkg-query prints matched lines to stdout and exits 1 (success = false)
+    exec.with_output(
+        "dpkg-query",
+        "ii \tnvidia-driver-550\tnvidia-driver-550:amd64\n\
+         ii \tlibnvidia-gl-550\tlibnvidia-gl-550:amd64\n\
+         ii \tlibnvidia-gl-550\tlibnvidia-gl-550:i386\n\
+         rc \tnvidia-driver-535\tnvidia-driver-535\n",
+        false,
+    );
+
+    let res = apply_gpu_driver(
+        &paths,
+        &exec,
+        "sess-deb-exit1",
+        DistroFamily::DebianApt,
+        "ubuntu-drivers",
+    )
+    .unwrap();
+
+    assert_eq!(
+        res.record.installed_packages,
+        vec![
+            "nvidia-driver-550",
+            "libnvidia-gl-550",
+            "libnvidia-gl-550:i386"
+        ]
+    );
+}

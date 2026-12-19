@@ -287,7 +287,9 @@ fn query_dpkg_nvidia_packages(exec: &dyn CommandExecutor) -> Vec<String> {
     )) else {
         return Vec::new();
     };
-    if !out.success {
+    // `dpkg-query -W` exits 1 if *any* glob pattern matches no packages while still printing matches
+    // for the remaining patterns to stdout; only exit codes outside {0, 1} indicate a hard error.
+    if (!out.success && out.status_code != Some(1)) || out.stdout.trim().is_empty() {
         return Vec::new();
     }
     let parsed = parse_dpkg_query_installed(&out.stdout);
