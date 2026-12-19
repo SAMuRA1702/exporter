@@ -3,14 +3,11 @@ import { AlertCircle, ArrowLeftRight, Check, LoaderCircle, X } from "lucide-reac
 import type { LinmoveApi } from "./api/tauri";
 import { I18nProvider, useI18n, type Locale, type TranslationKey } from "./i18n";
 import { PairingScreen } from "./screens/PairingScreen";
+import { PlanScreen } from "./screens/PlanScreen";
 import { RoleDiscoveryScreen } from "./screens/RoleDiscoveryScreen";
+import { SummaryScreen } from "./screens/SummaryScreen";
+import { TransferScreen } from "./screens/TransferScreen";
 import { WizardProvider, useWizardStore, type WizardStep } from "./store/wizardStore";
-
-export interface WizardPlaceholderProps {
-  step: 3 | 4 | 5;
-  titleKey: TranslationKey;
-  descKey: TranslationKey;
-}
 
 const STEP_ITEMS: readonly { step: WizardStep; labelKey: TranslationKey }[] = [
   { step: 1, labelKey: "step.1" },
@@ -19,33 +16,6 @@ const STEP_ITEMS: readonly { step: WizardStep; labelKey: TranslationKey }[] = [
   { step: 4, labelKey: "step.4" },
   { step: 5, labelKey: "step.5" },
 ];
-
-// Typed slot containers ready for Task 12 screens to drop straight in.
-function WizardStepPlaceholder({ step, titleKey, descKey }: WizardPlaceholderProps) {
-  const { t } = useI18n();
-  const { setStep } = useWizardStore();
-  return (
-    <section
-      className="screen panel"
-      data-testid={`wizard-step-${step}-placeholder`}
-    >
-      <div className="screen-heading">
-        <h1>{t(titleKey)}</h1>
-        <p>{t(descKey)}</p>
-      </div>
-      <div className="action-row">
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={() => setStep((step - 1) as WizardStep)}
-        >
-          {t("common.back")}
-        </button>
-        <span />
-      </div>
-    </section>
-  );
-}
 
 function AppHeader() {
   const { locale, setLocale, t } = useI18n();
@@ -139,27 +109,9 @@ function WizardBody() {
         <>
           {step === 1 && <RoleDiscoveryScreen />}
           {step === 2 && <PairingScreen />}
-          {step === 3 && (
-            <WizardStepPlaceholder
-              step={3}
-              titleKey="placeholder.step3.title"
-              descKey="placeholder.step3.desc"
-            />
-          )}
-          {step === 4 && (
-            <WizardStepPlaceholder
-              step={4}
-              titleKey="placeholder.step4.title"
-              descKey="placeholder.step4.desc"
-            />
-          )}
-          {step === 5 && (
-            <WizardStepPlaceholder
-              step={5}
-              titleKey="placeholder.step5.title"
-              descKey="placeholder.step5.desc"
-            />
-          )}
+          {step === 3 && <PlanScreen />}
+          {step === 4 && <TransferScreen />}
+          {step === 5 && <SummaryScreen />}
         </>
       )}
     </main>

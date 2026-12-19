@@ -12,6 +12,7 @@ import {
 
 import {
   extractErrorMessage,
+  hasSystemOpsPayload,
   linmoveApi,
   type CloseAppsResult,
   type DiscoveredPeer,
@@ -124,6 +125,11 @@ export function WizardProvider({ api = linmoveApi, children }: WizardProviderPro
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const migrationPlanRef = useRef<MigrationPlan | null>(null);
+
+  useEffect(() => {
+    migrationPlanRef.current = migrationPlan;
+  }, [migrationPlan]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -232,7 +238,16 @@ export function WizardProvider({ api = linmoveApi, children }: WizardProviderPro
           return;
         }
         setTransferDone(done);
-        setStep(5);
+        const activePlan = migrationPlanRef.current;
+        const receiverNeedsSystemStep =
+          done.role === "receiver" &&
+          done.success &&
+          !done.queued_online &&
+          activePlan !== null &&
+          hasSystemOpsPayload(activePlan.system_ops);
+        if (!receiverNeedsSystemStep) {
+          setStep(5);
+        }
       }),
     );
 

@@ -548,9 +548,9 @@ describe("Screen 2: Pairing PIN (Sender & Receiver)", () => {
       expect(api.submitPin).toHaveBeenCalledWith("482910");
     });
 
-    // Transitions cleanly to Step 3 placeholder once paired
+    // Transitions cleanly to Step 3 PlanScreen once paired
     expect(
-      await screen.findByTestId("wizard-step-3-placeholder"),
+      await screen.findByTestId("plan-screen"),
     ).toBeInTheDocument();
   });
 

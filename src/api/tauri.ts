@@ -528,3 +528,61 @@ export function formatCountdown(totalSecs: number): string {
   const secs = clamped % 60;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
+
+export const MIN_SPACE_RESERVE_BYTES = 2 * 1024 * 1024 * 1024;
+export const GIB_BYTES = 1024 * 1024 * 1024;
+
+export interface SpaceRequirement {
+  selectedBytes: number;
+  backupEstimateBytes: number;
+  reserveBytes: number;
+  totalRequiredBytes: number;
+}
+
+export function calculateSpaceRequirement(
+  selectedBytes: number,
+  backupEstimateBytes: number,
+): SpaceRequirement {
+  const safeSelected = Math.max(0, selectedBytes);
+  const safeBackup = Math.max(0, backupEstimateBytes);
+  const reserveBytes = Math.max(
+    Math.floor(safeSelected / 20),
+    MIN_SPACE_RESERVE_BYTES,
+  );
+  return {
+    selectedBytes: safeSelected,
+    backupEstimateBytes: safeBackup,
+    reserveBytes,
+    totalRequiredBytes: safeSelected + safeBackup + reserveBytes,
+  };
+}
+
+export function hasSystemOpsPayload(plan: SystemOpsPlan): boolean {
+  return (
+    plan.install_packages.length > 0 ||
+    plan.install_snaps.length > 0 ||
+    plan.hosts_entries.length > 0 ||
+    plan.cups_printers.length > 0 ||
+    plan.add_groups.length > 0 ||
+    plan.enable_ntsync ||
+    plan.set_vm_max_map_count ||
+    plan.wifi_powersave_disable ||
+    plan.dns_servers.length > 0 ||
+    plan.install_gpu_driver !== null
+  );
+}
+
+export function countSystemOps(plan: SystemOpsPlan): number {
+  let count = 0;
+  count += plan.install_packages.length;
+  count += plan.install_snaps.length;
+  count += plan.hosts_entries.length;
+  count += plan.cups_printers.length;
+  count += plan.add_groups.length;
+  if (plan.enable_ntsync) count += 1;
+  if (plan.set_vm_max_map_count) count += 1;
+  if (plan.wifi_powersave_disable) count += 1;
+  if (plan.dns_servers.length > 0) count += 1;
+  if (plan.install_gpu_driver !== null) count += 1;
+  return count;
+}
