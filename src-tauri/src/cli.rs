@@ -8,17 +8,15 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use linmove_core::model::ElevationMode;
-use linmove_core::offline::{load_pending_online, mark_pending_online_completed};
-use linmove_core::privileged::SYSTEM_TRANSACTIONS_DIR;
+use linmove_core::offline::load_pending_online;
 use linmove_core::rollback::{
     invoke_system_rollback, list_transactions, load_transaction_journal, rollback_user_layer,
-    save_transaction_journal,
 };
 use linmove_core::transfer::default_state_dir;
 
 use crate::state::{
-    apply_system_layer_with_mode, has_system_ops_payload, resolve_home_dir, run_flatpak_installs,
+    apply_system_layer_with_mode, execute_resume_online_with, has_system_ops_payload,
+    resolve_home_dir, run_flatpak_installs,
 };
 
 #[derive(Debug, Parser)]
@@ -81,7 +79,6 @@ where
 
     let command = cli.command?;
     let state_dir = default_state_dir();
-    let home_dir = resolve_home_dir();
 
     let result = match command {
         Commands::Rollback {
@@ -101,7 +98,9 @@ where
             if list || session.is_none() {
                 run_resume_online_list(&state_dir)
             } else if let Some(session_id) = session {
-                run_resume_online_session(&state_dir, &home_dir, &session_id)
+                resolve_home_dir().and_then(|home_dir| {
+                    run_resume_online_session(&state_dir, &home_dir, &session_id)
+                })
             } else {
                 Ok(())
             }
@@ -214,48 +213,22 @@ fn run_resume_online_session(
     home_dir: &Path,
     session_id: &str,
 ) -> Result<(), String> {
-    let plans = load_pending_online(state_dir)
-        .map_err(|err| format!("failed to load pending online plans: {err}"))?;
-    let plan = plans
-        .into_iter()
-        .find(|p| p.session_id == session_id)
-        .ok_or_else(|| format!("pending online session `{session_id}` not found"))?;
+    let result = execute_resume_online_with(
+        state_dir,
+        home_dir,
+        session_id,
+        run_flatpak_installs,
+        |ops, home| apply_system_layer_with_mode(ops, home, true, false),
+    )?;
 
-    if !plan.flatpaks.is_empty() {
-        let installed = run_flatpak_installs(&plan.flatpaks)?;
-        println!(
-            "Installed {} Flatpak application(s) for session `{session_id}`.",
-            installed.len()
-        );
+    for line in &result.logs {
+        println!("{line}");
     }
-
-    let mut completed = true;
-    if has_system_ops_payload(&plan.system_ops) {
-        let result = apply_system_layer_with_mode(&plan.system_ops, home_dir, true, false)?;
-        println!("{}", result.message);
-        if result.mode == ElevationMode::PkexecHelper && result.applied {
-            record_system_journal_path(state_dir, session_id);
-        } else {
-            completed = false;
-        }
-    }
-
-    if completed {
-        mark_pending_online_completed(state_dir, session_id)
-            .map_err(|err| format!("failed to mark session `{session_id}` completed: {err}"))?;
-        println!("Marked pending online session `{session_id}` as completed.");
-    } else {
+    if !result.completed {
         println!(
             "Session `{session_id}` remains queued until the generated apply script is executed."
         );
     }
 
     Ok(())
-}
-
-fn record_system_journal_path(state_dir: &Path, session_id: &str) {
-    if let Ok(mut journal) = load_transaction_journal(state_dir, session_id) {
-        journal.system_journal_path = Some(format!("{SYSTEM_TRANSACTIONS_DIR}/{session_id}.json"));
-        let _ = save_transaction_journal(state_dir, &journal);
-    }
 }

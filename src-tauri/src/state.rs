@@ -1,29 +1,95 @@
 //! Shared application state, typed IPC DTOs, control wire framing, and runtime helpers.
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use linmove_core::discovery::{AdvertiseHandle, BrowseHandle, DiscoveredPeer, TRANSFER_TCP_PORT};
 use linmove_core::hardware::probe_local_gpus;
+use linmove_core::keyring::{send_keyring_entries, KeyringError, KeyringStore, SecretEntry};
 use linmove_core::model::{
-    ElevationMode, FirewallStatus, FlatpakApp, GpuVendor, MigrationPlan, PendingOnlinePlan, Role,
-    RunningAppWarning, SystemOpsPlan, SystemProfile,
+    ElevationMode, FirewallStatus, FlatpakApp, GpuVendor, KeyringBackend, MigrationPlan,
+    PendingOnlinePlan, Role, RunningAppWarning, SystemOpsPlan, SystemProfile, TransactionJournal,
 };
-use linmove_core::privileged::{validate_system_ops_plan, write_apply_script};
-use linmove_core::rollback::{TransactionSummary, LINMOVE_HELPER_PATH};
+use linmove_core::offline::{
+    load_pending_online, mark_pending_online_completed, save_pending_online,
+};
+use linmove_core::privileged::{
+    detect_elevation_mode, validate_system_ops_plan, write_apply_script, SYSTEM_TRANSACTIONS_DIR,
+};
+use linmove_core::rollback::{
+    load_transaction_journal, rollback_user_layer, save_transaction_journal,
+    write_appimage_rollback_script, RollbackError, RollbackReport, TransactionSummary,
+    LINMOVE_HELPER_PATH,
+};
+use linmove_core::safety::detect_running_locked_apps;
 use linmove_core::transfer::{TransferControl, TransferSummary};
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::{getuid, Pid};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Mutex};
+use zeroize::Zeroizing;
 
 /// Maximum accepted JSON payload size for a single TLS control frame (16 MiB).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum accepted JSON payload size piped to `linmove-helper --apply` stdin (4 MiB).
+pub const MAX_HELPER_STDIN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Strict allowlist of application IDs that `close_running_apps` is permitted to signal.
+///
+/// Mirrors `KNOWN_LOCKED_APPS` aliases in `linmove_core::safety`.
+pub const ALLOWED_LOCKED_APP_IDS: &[&str] = &[
+    "google-chrome",
+    "google-chrome-stable",
+    "google-chrome-beta",
+    "google-chrome-unstable",
+    "com.google.chrome",
+    "chromium",
+    "chromium-browser",
+    "org.chromium.chromium",
+    "ungoogled-chromium",
+    "firefox",
+    "firefox-esr",
+    "org.mozilla.firefox",
+    "thunderbird",
+    "org.mozilla.thunderbird",
+    "telegram",
+    "telegram-desktop",
+    "org.telegram.desktop",
+    "discord",
+    "com.discordapp.discord",
+    "vesktop",
+    "dev.vencord.vesktop",
+    "steam",
+    "com.valvesoftware.steam",
+    "signal-desktop",
+    "signal",
+    "org.signal.signal",
+    "slack",
+    "com.slack.slack",
+    "brave",
+    "brave-browser",
+    "com.brave.browser",
+    "vivaldi",
+    "vivaldi-stable",
+    "com.vivaldi.vivaldi",
+    "obsidian",
+    "md.obsidian.obsidian",
+    "element-desktop",
+    "element",
+    "im.riot.riot",
+];
 
 // Tauri event names shared between backend emitters and the Task 11 frontend bridge.
 pub const EVENT_DISCOVERY_PEER: &str = "discovery://peer";
@@ -149,6 +215,19 @@ pub struct SystemLayerResult {
     pub applied: bool,
     pub script_path: Option<String>,
     pub message: String,
+    pub warnings: Vec<String>,
+}
+
+/// Structured result returned by `rollback_session`, preserving completed user-layer
+/// actions when system-layer rollback requires manual execution or fails.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct RollbackSessionResponse {
+    pub user_report: RollbackReport,
+    pub system_rolled_back: bool,
+    pub manual_command: Option<String>,
+    pub system_error: Option<String>,
+    pub rollback_script_path: Option<String>,
 }
 
 /// Result returned by `resume_online_session`.
@@ -450,6 +529,15 @@ pub fn apply_system_layer_with_mode(
     validate_system_ops_plan(plan)
         .map_err(|err| format!("invalid system operations plan: {err}"))?;
 
+    let payload = serde_json::to_vec(plan)
+        .map_err(|err| format!("failed to serialize system operations plan: {err}"))?;
+    if payload.len() > MAX_HELPER_STDIN_BYTES {
+        return Err(format!(
+            "system operations plan JSON ({} bytes) exceeds helper stdin limit ({MAX_HELPER_STDIN_BYTES} bytes)",
+            payload.len()
+        ));
+    }
+
     let helper_available = Path::new(LINMOVE_HELPER_PATH).exists();
     if force_script || !helper_available {
         let path = write_apply_script(home_dir, plan, &plan.session_id)
@@ -462,13 +550,11 @@ pub fn apply_system_layer_with_mode(
             message: format!(
                 "Generated fallback script at {display}. Run `sudo \"{display}\"` to apply system changes."
             ),
+            warnings: Vec::new(),
         });
     }
 
-    let payload = serde_json::to_vec(plan)
-        .map_err(|err| format!("failed to serialize system operations plan: {err}"))?;
     let elevator = if use_sudo { "sudo" } else { "pkexec" };
-
     let mut child = Command::new(elevator)
         .args([LINMOVE_HELPER_PATH, "--apply"])
         .stdin(Stdio::piped())
@@ -477,22 +563,33 @@ pub fn apply_system_layer_with_mode(
         .spawn()
         .map_err(|err| format!("failed to invoke `{elevator} {LINMOVE_HELPER_PATH}`: {err}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
+    let write_err = child.stdin.take().and_then(|mut stdin| {
         stdin
             .write_all(&payload)
-            .map_err(|err| format!("failed to write SystemOpsPlan to helper stdin: {err}"))?;
-    }
+            .err()
+            .map(|err| format!("failed to write SystemOpsPlan to helper stdin: {err}"))
+    });
 
+    // Always reap the child process even when stdin write failed to avoid zombies
+    // and to capture any real stderr emitted by pkexec / linmove-helper.
     let output = child
         .wait_with_output()
         .map_err(|err| format!("failed waiting for `{elevator} {LINMOVE_HELPER_PATH}`: {err}"))?;
 
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if let Some(w_err) = write_err {
+        return Err(if stderr.is_empty() {
+            format!("system layer apply failed: {w_err}")
+        } else {
+            format!("system layer apply failed: {w_err}; helper stderr: {stderr}")
+        });
+    }
+
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = if stderr.trim().is_empty() {
+        let msg = if stderr.is_empty() {
             format!("helper exited with status {}", output.status)
         } else {
-            stderr.trim().to_string()
+            stderr
         };
         return Err(format!("system layer apply failed: {msg}"));
     }
@@ -505,15 +602,443 @@ pub fn apply_system_layer_with_mode(
             "Applied system operations for session `{}` via {elevator} {LINMOVE_HELPER_PATH}.",
             plan.session_id
         ),
+        warnings: Vec::new(),
     })
 }
 
-/// Resolves the current user's home directory from `$HOME`, falling back to `state_dir`.
-pub fn resolve_home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+/// Pure helper resolving `$HOME` without falling back to `"/"`.
+pub fn resolve_home_dir_from(raw: Option<&OsStr>) -> Result<PathBuf, String> {
+    match raw.filter(|v| !v.is_empty()) {
+        Some(value) => Ok(PathBuf::from(value)),
+        None => Err("HOME environment variable is not set or empty".to_string()),
+    }
+}
+
+/// Resolves the current user's home directory from `$HOME`, failing explicitly if unset/empty.
+pub fn resolve_home_dir() -> Result<PathBuf, String> {
+    resolve_home_dir_from(std::env::var_os("HOME").as_deref())
+}
+
+/// Extracts allowlisted locked-app IDs referenced by `plan` so live process warnings can be computed.
+pub fn collect_known_app_ids_from_plan(plan: &MigrationPlan) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut push_unique = |candidate: &str| {
+        let norm = candidate.trim().to_ascii_lowercase();
+        if ALLOWED_LOCKED_APP_IDS.contains(&norm.as_str()) && !found.iter().any(|x| x == &norm) {
+            found.push(norm);
+        }
+    };
+
+    for app in plan.flatpaks.iter().chain(plan.heavy_flatpaks.iter()) {
+        push_unique(&app.id);
+    }
+    for snap in &plan.snaps {
+        push_unique(&snap.name);
+    }
+    for appimage in &plan.appimages {
+        push_unique(&appimage.name);
+    }
+
+    const PATH_MAPPINGS: &[(&str, &str)] = &[
+        ("google-chrome", "google-chrome"),
+        ("chromium", "chromium"),
+        ("ungoogled-chromium", "ungoogled-chromium"),
+        ("firefox", "firefox"),
+        ("thunderbird", "thunderbird"),
+        ("telegramdesktop", "telegram-desktop"),
+        ("discord", "discord"),
+        ("vesktop", "vesktop"),
+        ("steam", "steam"),
+        (".steam", "steam"),
+        ("signal", "signal-desktop"),
+        ("slack", "slack"),
+        ("bravesoftware", "brave-browser"),
+        ("brave-browser", "brave-browser"),
+        ("vivaldi", "vivaldi"),
+        ("obsidian", "obsidian"),
+        ("element", "element-desktop"),
+    ];
+
+    for item in &plan.items {
+        let lower = item.rel_path.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix(".var/app/") {
+            if let Some(app_id) = rest.split('/').next() {
+                push_unique(app_id);
+            }
+        }
+        for segment in lower.split('/') {
+            for &(needle, alias) in PATH_MAPPINGS {
+                if segment == needle {
+                    push_unique(alias);
+                }
+            }
+        }
+    }
+
+    found
+}
+
+/// Refreshes `plan.running_app_warnings` by scanning `proc_root` for known locked apps in `plan`.
+pub fn refresh_running_app_warnings(plan: &mut MigrationPlan, proc_root: &Path) {
+    let selected = collect_known_app_ids_from_plan(plan);
+    plan.running_app_warnings = detect_running_locked_apps(proc_root, &selected);
+}
+
+/// Safely sends `SIGTERM` to matching locked apps owned by the current UID inside `proc_root`.
+///
+/// Rejects any `app_id` not in [`ALLOWED_LOCKED_APP_IDS`] or not in `allowed_plan_ids`.
+pub fn close_running_apps_in_proc(
+    proc_root: &Path,
+    requested_app_ids: &[String],
+    allowed_plan_ids: &[String],
+) -> Result<CloseAppsResult, String> {
+    if requested_app_ids.is_empty() {
+        return Ok(CloseAppsResult {
+            terminated_pids: Vec::new(),
+            remaining: Vec::new(),
+        });
+    }
+
+    let allowed_norm: Vec<String> = allowed_plan_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut filtered = Vec::new();
+    for raw in requested_app_ids {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !ALLOWED_LOCKED_APP_IDS.contains(&norm.as_str()) {
+            return Err(format!(
+                "refusing to close non-allowlisted application `{raw}`"
+            ));
+        }
+        if !allowed_norm.iter().any(|p| p == &norm) {
+            return Err(format!(
+                "application `{raw}` is not present in the active plan's running app warnings"
+            ));
+        }
+        if !filtered.iter().any(|x| x == &norm) {
+            filtered.push(norm);
+        }
+    }
+
+    let warnings = detect_running_locked_apps(proc_root, &filtered);
+    let self_pid = std::process::id();
+    let current_uid = getuid().as_raw();
+    let mut terminated_pids = Vec::new();
+
+    for warning in &warnings {
+        if warning.pid <= 1 || warning.pid == self_pid {
+            continue;
+        }
+        let Ok(pid_i32) = i32::try_from(warning.pid) else {
+            continue;
+        };
+        let proc_dir = proc_root.join(warning.pid.to_string());
+        let Ok(meta) = fs::metadata(&proc_dir) else {
+            continue;
+        };
+        if meta.uid() != current_uid {
+            continue;
+        }
+        if kill(Pid::from_raw(pid_i32), Signal::SIGTERM).is_ok() {
+            terminated_pids.push(warning.pid);
+        }
+    }
+
+    let remaining = detect_running_locked_apps(proc_root, &filtered);
+    Ok(CloseAppsResult {
+        terminated_pids,
+        remaining,
+    })
+}
+
+fn load_or_create_journal(
+    state_dir: &Path,
+    session_id: &str,
+    home_dir: &Path,
+) -> Result<TransactionJournal, String> {
+    match load_transaction_journal(state_dir, session_id) {
+        Ok(journal) => Ok(journal),
+        Err(RollbackError::JournalNotFound { .. }) => Ok(TransactionJournal {
+            session_id: session_id.to_string(),
+            created_at_secs: now_unix_secs(),
+            user_home: home_dir.to_string_lossy().into_owned(),
+            backups: Vec::new(),
+            installed_flatpaks: Vec::new(),
+            dconf_snapshot_path: None,
+            system_journal_path: None,
+            appimage_rollback_script: None,
+        }),
+        Err(err) => Err(format!(
+            "failed to load transaction journal `{session_id}`: {err}"
+        )),
+    }
+}
+
+/// Persists `system_journal_path` into the session's `TransactionJournal` (creating a minimal
+/// journal if none existed yet), returning an explicit error on failure.
+pub fn record_system_journal_path(
+    state_dir: &Path,
+    session_id: &str,
+    home_dir: &Path,
+) -> Result<(), String> {
+    let mut journal = load_or_create_journal(state_dir, session_id, home_dir)?;
+    journal.system_journal_path = Some(format!("{SYSTEM_TRANSACTIONS_DIR}/{session_id}.json"));
+    save_transaction_journal(state_dir, &journal)
+        .map(|_| ())
+        .map_err(|err| format!("failed to persist system_journal_path for `{session_id}`: {err}"))
+}
+
+/// Appends newly installed Flatpak IDs (deduplicated) into the session's `TransactionJournal`.
+pub fn record_installed_flatpaks_in_journal(
+    state_dir: &Path,
+    session_id: &str,
+    home_dir: &Path,
+    installed: &[String],
+) -> Result<(), String> {
+    if installed.is_empty() {
+        return Ok(());
+    }
+    let mut journal = load_or_create_journal(state_dir, session_id, home_dir)?;
+    for id in installed {
+        if !journal.installed_flatpaks.iter().any(|x| x == id) {
+            journal.installed_flatpaks.push(id.clone());
+        }
+    }
+    save_transaction_journal(state_dir, &journal)
+        .map(|_| ())
+        .map_err(|err| format!("failed to persist installed_flatpaks for `{session_id}`: {err}"))
+}
+
+/// Executes a queued `PendingOnlinePlan` with injectable Flatpak and system-layer runners,
+/// persisting installed Flatpaks into the rollback journal and clearing `pending.flatpaks`
+/// before applying system operations so partial progress is never lost or repeated.
+pub fn execute_resume_online_with<F, G>(
+    state_dir: &Path,
+    home_dir: &Path,
+    session_id: &str,
+    install_flatpaks: F,
+    apply_system: G,
+) -> Result<ResumeOnlineResult, String>
+where
+    F: FnOnce(&[FlatpakApp]) -> Result<Vec<String>, String>,
+    G: FnOnce(&SystemOpsPlan, &Path) -> Result<SystemLayerResult, String>,
+{
+    let plans = load_pending_online(state_dir)
+        .map_err(|err| format!("failed to load pending online plans: {err}"))?;
+    let mut plan = plans
+        .into_iter()
+        .find(|p| p.session_id == session_id)
+        .ok_or_else(|| format!("pending online session `{session_id}` not found"))?;
+
+    let mut logs = Vec::new();
+    let needs_system_ops = has_system_ops_payload(&plan.system_ops);
+
+    let flatpaks_installed = if !plan.flatpaks.is_empty() {
+        let installed = install_flatpaks(&plan.flatpaks)?;
+        record_installed_flatpaks_in_journal(state_dir, session_id, home_dir, &installed)?;
+        logs.push(format!("Installed {} Flatpak app(s).", installed.len()));
+        if needs_system_ops {
+            plan.flatpaks.clear();
+            save_pending_online(state_dir, &plan).map_err(|err| {
+                format!("failed to update pending online plan after Flatpak install: {err}")
+            })?;
+        }
+        installed
+    } else {
+        Vec::new()
+    };
+
+    let mut completed = true;
+    let system_layer = if needs_system_ops {
+        let mut res = apply_system(&plan.system_ops, home_dir)?;
+        logs.push(res.message.clone());
+        if res.mode == ElevationMode::PkexecHelper && res.applied {
+            record_system_journal_path(state_dir, session_id, home_dir)?;
+        } else {
+            completed = false;
+        }
+        for warn in &res.warnings {
+            logs.push(format!("warning: {warn}"));
+        }
+        res.warnings.shrink_to_fit();
+        Some(res)
+    } else {
+        None
+    };
+
+    if completed {
+        mark_pending_online_completed(state_dir, session_id)
+            .map_err(|err| format!("failed to clear pending session `{session_id}`: {err}"))?;
+        logs.push(format!("Session `{session_id}` marked completed."));
+    }
+
+    Ok(ResumeOnlineResult {
+        session_id: session_id.to_string(),
+        flatpaks_installed,
+        system_layer,
+        completed,
+        logs,
+    })
+}
+
+/// Executes GUI rollback while respecting AppImage/no-Polkit fallback and always returning
+/// the completed `user_report` even if system-layer rollback requires manual execution or fails.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_gui_rollback_with<F>(
+    state_dir: &Path,
+    session_id: &str,
+    dry_run: bool,
+    is_appimage: bool,
+    polkit_active: bool,
+    helper_exists: bool,
+    home_dir: Option<&Path>,
+    run_system_rollback: F,
+) -> Result<RollbackSessionResponse, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    let journal = load_transaction_journal(state_dir, session_id)
+        .map_err(|err| format!("failed to load rollback journal `{session_id}`: {err}"))?;
+    let user_report = rollback_user_layer(&journal, dry_run)
+        .map_err(|err| format!("rollback failed for `{session_id}`: {err}"))?;
+
+    let mut rollback_script_path = journal.appimage_rollback_script.clone();
+    if journal.system_journal_path.is_none() {
+        return Ok(RollbackSessionResponse {
+            user_report,
+            system_rolled_back: false,
+            manual_command: None,
+            system_error: None,
+            rollback_script_path,
+        });
+    }
+
+    let manual_cmd = format!("sudo {LINMOVE_HELPER_PATH} --rollback {session_id}");
+    if dry_run {
+        return Ok(RollbackSessionResponse {
+            user_report,
+            system_rolled_back: false,
+            manual_command: Some(manual_cmd),
+            system_error: None,
+            rollback_script_path,
+        });
+    }
+
+    let mode = detect_elevation_mode(is_appimage, polkit_active);
+    if mode == ElevationMode::GeneratedScript || !helper_exists {
+        if rollback_script_path.is_none() && is_appimage {
+            if let (Some(home), Some(appimage_env)) = (
+                home_dir,
+                std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()),
+            ) {
+                if let Ok(path) =
+                    write_appimage_rollback_script(home, Path::new(&appimage_env), session_id)
+                {
+                    rollback_script_path = Some(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        return Ok(RollbackSessionResponse {
+            user_report,
+            system_rolled_back: false,
+            manual_command: Some(manual_cmd),
+            system_error: None,
+            rollback_script_path,
+        });
+    }
+
+    match run_system_rollback(session_id) {
+        Ok(()) => Ok(RollbackSessionResponse {
+            user_report,
+            system_rolled_back: true,
+            manual_command: None,
+            system_error: None,
+            rollback_script_path,
+        }),
+        Err(err) => Ok(RollbackSessionResponse {
+            user_report,
+            system_rolled_back: false,
+            manual_command: Some(manual_cmd),
+            system_error: Some(err),
+            rollback_script_path,
+        }),
+    }
+}
+
+struct PreExportedKeyringStore {
+    backend: KeyringBackend,
+    entries: Mutex<Option<Zeroizing<Vec<SecretEntry>>>>,
+}
+
+impl PreExportedKeyringStore {
+    fn new(backend: KeyringBackend, entries: Zeroizing<Vec<SecretEntry>>) -> Self {
+        Self {
+            backend,
+            entries: Mutex::new(Some(entries)),
+        }
+    }
+}
+
+#[async_trait]
+impl KeyringStore for PreExportedKeyringStore {
+    async fn export_secrets(&self) -> Result<Vec<SecretEntry>, KeyringError> {
+        let taken = self.entries.lock().await.take();
+        Ok(taken.map(|z| z.to_vec()).unwrap_or_default())
+    }
+
+    async fn import_secrets(&self, _entries: &[SecretEntry]) -> Result<usize, KeyringError> {
+        Err(KeyringError::NoBackend)
+    }
+
+    fn backend(&self) -> KeyringBackend {
+        self.backend
+    }
+}
+
+/// Exports secrets FIRST before sending `ControlMessage::KeyringStatus`, preventing
+/// Receiver from hanging on `present: true` if local `export_secrets()` fails.
+pub async fn send_keyring_after_export<S, W>(
+    store: &S,
+    writer: &mut W,
+) -> Result<(usize, Option<String>), io::Error>
+where
+    S: KeyringStore + ?Sized,
+    W: AsyncWrite + Unpin,
+{
+    let exported = match store.export_secrets().await {
+        Ok(entries) => Zeroizing::new(entries),
+        Err(err) => {
+            let warning = format!("Keyring export skipped: {err}");
+            write_control_frame(
+                writer,
+                &ControlMessage::KeyringStatus {
+                    present: false,
+                    warning: Some(warning.clone()),
+                },
+            )
+            .await?;
+            return Ok((0, Some(warning)));
+        }
+    };
+
+    write_control_frame(
+        writer,
+        &ControlMessage::KeyringStatus {
+            present: true,
+            warning: None,
+        },
+    )
+    .await?;
+
+    let pre = PreExportedKeyringStore::new(store.backend(), exported);
+    match send_keyring_entries(&pre, writer).await {
+        Ok(count) => Ok((count, None)),
+        Err(err) => Err(io::Error::other(format!(
+            "failed to send exported keyring entries: {err}"
+        ))),
+    }
 }
 
 /// Helper verifying `PairedChannel` stream boxing compiles cleanly without adding `tokio-rustls`.
@@ -593,5 +1118,289 @@ mod tests {
         tx.write_all(&too_large).await.unwrap();
         let err = read_control_frame(&mut rx).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn resolve_home_dir_from_rejects_missing_or_empty_home() {
+        assert!(resolve_home_dir_from(None).is_err());
+        assert!(resolve_home_dir_from(Some(std::ffi::OsStr::new(""))).is_err());
+        assert_eq!(
+            resolve_home_dir_from(Some(std::ffi::OsStr::new("/home/alice"))).unwrap(),
+            PathBuf::from("/home/alice")
+        );
+    }
+
+    #[test]
+    fn close_running_apps_rejects_non_allowlisted_app_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        for forbidden in ["bash", "gnome-shell", "kwin_wayland", "ssh-agent"] {
+            let err = close_running_apps_in_proc(
+                tmp.path(),
+                &[forbidden.to_string()],
+                &[forbidden.to_string()],
+            )
+            .unwrap_err();
+            assert!(
+                err.to_lowercase().contains("allowlist")
+                    || err.to_lowercase().contains("unsupported"),
+                "expected allowlist rejection for {forbidden}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn close_running_apps_rejects_allowlisted_app_not_in_plan_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = close_running_apps_in_proc(
+            tmp.path(),
+            &["firefox".to_string()],
+            &["steam".to_string()],
+        )
+        .unwrap_err();
+        assert!(err.contains("firefox"), "expected app id in error: {err}");
+    }
+
+    #[test]
+    fn resume_online_records_installed_flatpaks_and_clears_pending_on_partial_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let mut ops = SystemOpsPlan::empty("sess-partial-001".to_string());
+        ops.target_username = "alice".to_string();
+        ops.install_packages.push("git".to_string());
+        let pending = PendingOnlinePlan {
+            session_id: "sess-partial-001".to_string(),
+            created_at_secs: 1_700_000_000,
+            flatpaks: vec![FlatpakApp {
+                id: "org.mozilla.firefox".to_string(),
+                scope: linmove_core::model::FlatpakScope::User,
+                data_bytes: 1024,
+            }],
+            system_ops: ops,
+        };
+        linmove_core::offline::save_pending_online(&state_dir, &pending).unwrap();
+
+        let res = execute_resume_online_with(
+            &state_dir,
+            &home_dir,
+            "sess-partial-001",
+            |apps| Ok(apps.iter().map(|a| a.id.clone()).collect()),
+            |_ops, _home| {
+                Ok(SystemLayerResult {
+                    mode: ElevationMode::GeneratedScript,
+                    applied: false,
+                    script_path: Some("/home/alice/linmove-system-apply.sh".to_string()),
+                    message: "script generated".to_string(),
+                    warnings: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+
+        assert!(!res.completed);
+        assert_eq!(res.flatpaks_installed, vec!["org.mozilla.firefox"]);
+
+        let journal =
+            linmove_core::rollback::load_transaction_journal(&state_dir, "sess-partial-001")
+                .unwrap();
+        assert_eq!(journal.installed_flatpaks, vec!["org.mozilla.firefox"]);
+
+        let remaining = linmove_core::offline::load_pending_online(&state_dir).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(
+            remaining[0].flatpaks.is_empty(),
+            "expected already-installed flatpaks to be cleared from pending plan"
+        );
+    }
+
+    #[test]
+    fn gui_rollback_returns_partial_response_and_manual_command_without_helper_or_polkit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let created = home_dir.join("migrated.txt");
+        std::fs::write(&created, b"data").unwrap();
+
+        let journal = linmove_core::model::TransactionJournal {
+            session_id: "sess-rb-partial".to_string(),
+            created_at_secs: 1_700_000_001,
+            user_home: home_dir.to_string_lossy().into_owned(),
+            backups: vec![linmove_core::model::BackupRecord {
+                target_path: created.to_string_lossy().into_owned(),
+                backup_path: None,
+                created_new: true,
+            }],
+            installed_flatpaks: Vec::new(),
+            dconf_snapshot_path: None,
+            system_journal_path: Some("/var/lib/linmove/transactions/sess-rb-partial.json".into()),
+            appimage_rollback_script: None,
+        };
+        linmove_core::rollback::save_transaction_journal(&state_dir, &journal).unwrap();
+
+        let resp = execute_gui_rollback_with(
+            &state_dir,
+            "sess-rb-partial",
+            false,
+            true,  // is_appimage
+            false, // polkit_active
+            false, // helper_exists
+            Some(&home_dir),
+            |_sid| panic!("must not invoke pkexec when AppImage or helper missing"),
+        )
+        .unwrap();
+
+        assert!(!created.exists());
+        assert_eq!(resp.user_report.removed_files.len(), 1);
+        assert!(!resp.system_rolled_back);
+        assert!(resp
+            .manual_command
+            .as_deref()
+            .unwrap_or("")
+            .contains("--rollback sess-rb-partial"));
+    }
+
+    #[test]
+    fn gui_rollback_preserves_user_report_when_system_rollback_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let created = home_dir.join("migrated.txt");
+        std::fs::write(&created, b"data").unwrap();
+
+        let journal = linmove_core::model::TransactionJournal {
+            session_id: "sess-rb-fail".to_string(),
+            created_at_secs: 1_700_000_002,
+            user_home: home_dir.to_string_lossy().into_owned(),
+            backups: vec![linmove_core::model::BackupRecord {
+                target_path: created.to_string_lossy().into_owned(),
+                backup_path: None,
+                created_new: true,
+            }],
+            installed_flatpaks: Vec::new(),
+            dconf_snapshot_path: None,
+            system_journal_path: Some("/var/lib/linmove/transactions/sess-rb-fail.json".into()),
+            appimage_rollback_script: None,
+        };
+        linmove_core::rollback::save_transaction_journal(&state_dir, &journal).unwrap();
+
+        let resp = execute_gui_rollback_with(
+            &state_dir,
+            "sess-rb-fail",
+            false,
+            false,
+            true,
+            true,
+            Some(&home_dir),
+            |_sid| Err("polkit dismissed".to_string()),
+        )
+        .unwrap();
+
+        assert!(!created.exists());
+        assert_eq!(resp.user_report.removed_files.len(), 1);
+        assert!(!resp.system_rolled_back);
+        assert_eq!(resp.system_error.as_deref(), Some("polkit dismissed"));
+        assert!(resp.manual_command.is_some());
+    }
+
+    struct FailingKeyringStore;
+
+    #[async_trait::async_trait]
+    impl linmove_core::keyring::KeyringStore for FailingKeyringStore {
+        async fn export_secrets(
+            &self,
+        ) -> Result<Vec<linmove_core::keyring::SecretEntry>, linmove_core::keyring::KeyringError>
+        {
+            Err(linmove_core::keyring::KeyringError::NoBackend)
+        }
+
+        async fn import_secrets(
+            &self,
+            _entries: &[linmove_core::keyring::SecretEntry],
+        ) -> Result<usize, linmove_core::keyring::KeyringError> {
+            Ok(0)
+        }
+
+        fn backend(&self) -> linmove_core::model::KeyringBackend {
+            linmove_core::model::KeyringBackend::GnomeKeyring
+        }
+    }
+
+    #[tokio::test]
+    async fn send_keyring_after_export_sends_absent_status_when_export_fails() {
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let (count, warn) = send_keyring_after_export(&FailingKeyringStore, &mut tx)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(warn.is_some());
+
+        let msg = read_control_frame(&mut rx).await.unwrap();
+        match msg {
+            ControlMessage::KeyringStatus { present, warning } => {
+                assert!(
+                    !present,
+                    "must send present=false when export_secrets fails"
+                );
+                assert!(warning.is_some());
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apply_system_layer_rejects_oversized_plan_before_spawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut plan = SystemOpsPlan::empty("sess-big-001".to_string());
+        plan.target_username = "alice".to_string();
+        // Push enough valid package names to exceed 4 MiB JSON stdin limit.
+        for i in 0..450_000 {
+            plan.install_packages.push(format!("pkg{i}"));
+        }
+        let err = apply_system_layer_with_mode(&plan, tmp.path(), false, false).unwrap_err();
+        assert!(
+            err.contains("4194304")
+                || err.to_lowercase().contains("limit")
+                || err.to_lowercase().contains("exceed"),
+            "expected stdin size error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn collect_known_app_ids_from_plan_detects_flatpaks_and_home_items() {
+        let mut plan = MigrationPlan::empty("sess-apps-001".to_string());
+        plan.flatpaks.push(FlatpakApp {
+            id: "org.mozilla.firefox".to_string(),
+            scope: linmove_core::model::FlatpakScope::User,
+            data_bytes: 10,
+        });
+        plan.items.push(linmove_core::model::TransferItem {
+            rel_path: ".config/google-chrome".to_string(),
+            size_bytes: 10,
+            is_dir: true,
+            category: "configs".to_string(),
+        });
+        let ids = collect_known_app_ids_from_plan(&plan);
+        assert!(ids.contains(&"org.mozilla.firefox".to_string()));
+        assert!(ids.contains(&"google-chrome".to_string()));
+    }
+
+    #[test]
+    fn record_system_journal_path_creates_journal_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        record_system_journal_path(&state_dir, "sess-new-001", &home_dir).unwrap();
+        let j =
+            linmove_core::rollback::load_transaction_journal(&state_dir, "sess-new-001").unwrap();
+        assert_eq!(
+            j.system_journal_path.as_deref(),
+            Some("/var/lib/linmove/transactions/sess-new-001.json")
+        );
     }
 }

@@ -12,19 +12,19 @@ use linmove_core::diff::{build_migration_plan, probe_local_system_profile};
 use linmove_core::discovery::{
     detect_firewall_status, DiscoveredPeer, DiscoverySource, LanDiscovery,
 };
-use linmove_core::keyring::{receive_keyring_entries, send_keyring_entries, SecretServiceStore};
+use linmove_core::keyring::{receive_keyring_entries, SecretServiceStore};
 use linmove_core::model::{
     ElevationMode, MigrationPlan, PendingOnlinePlan, Role, SystemOpsPlan, SystemProfile,
     TransactionJournal,
 };
 use linmove_core::offline::{
-    check_internet_reachable, load_pending_online, mark_pending_online_completed,
-    save_pending_online, DEFAULT_CONNECTIVITY_ENDPOINTS,
+    check_internet_reachable, load_pending_online, save_pending_online,
+    DEFAULT_CONNECTIVITY_ENDPOINTS,
 };
-use linmove_core::privileged::{detect_elevation_mode, SYSTEM_TRANSACTIONS_DIR};
+use linmove_core::privileged::detect_elevation_mode;
 use linmove_core::rollback::{
-    invoke_system_rollback, list_transactions, load_transaction_journal, rollback_user_layer,
-    save_transaction_journal, write_appimage_rollback_script, RollbackReport,
+    invoke_system_rollback, list_transactions, save_transaction_journal,
+    write_appimage_rollback_script, LINMOVE_HELPER_PATH,
 };
 use linmove_core::safety::{check_free_space, detect_running_locked_apps, query_available_space};
 use linmove_core::transfer::{
@@ -34,22 +34,25 @@ use linmove_core::user_apply::{
     cleanup_lock_files, enforce_sensitive_permissions, refresh_desktop_caches,
     rewrite_home_user_files,
 };
-use nix::sys::signal::{kill, Signal};
-use nix::unistd::Pid;
 use tauri::{AppHandle, Emitter, State};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use zeroize::Zeroizing;
 
 use crate::state::{
-    apply_system_layer_with_mode, box_paired_stream, connect_peer_tcp, derive_session_id,
-    detect_polkit_agent_active, has_system_ops_payload, is_appimage_runtime, now_unix_secs,
-    read_control_frame, resolve_home_dir, run_flatpak_installs, write_control_frame,
-    ActiveDiscovery, AppState, CloseAppsResult, ControlMessage, InitialStateResponse,
-    PairingStatusEvent, ResumeOnlineResult, SystemLayerResult, TransferDoneEvent, TransferLogEvent,
-    EVENT_DISCOVERY_PEER, EVENT_PAIRING_STATUS, EVENT_PLAN_READY, EVENT_TRANSFER_DONE,
-    EVENT_TRANSFER_LOG, EVENT_TRANSFER_PROGRESS,
+    apply_system_layer_with_mode, box_paired_stream, close_running_apps_in_proc, connect_peer_tcp,
+    derive_session_id, detect_polkit_agent_active, execute_gui_rollback_with,
+    execute_resume_online_with, has_system_ops_payload, is_appimage_runtime, now_unix_secs,
+    read_control_frame, record_system_journal_path, refresh_running_app_warnings, resolve_home_dir,
+    run_flatpak_installs, send_keyring_after_export, write_control_frame, ActiveDiscovery,
+    AppState, CloseAppsResult, ControlMessage, InitialStateResponse, PairingStatusEvent,
+    ResumeOnlineResult, RollbackSessionResponse, SystemLayerResult, TransferDoneEvent,
+    TransferLogEvent, EVENT_DISCOVERY_PEER, EVENT_PAIRING_STATUS, EVENT_PLAN_READY,
+    EVENT_TRANSFER_DONE, EVENT_TRANSFER_LOG, EVENT_TRANSFER_PROGRESS,
 };
+
+const PROFILE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
+const PLAN_WAIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// 1. Probes local host metadata, firewall readiness, elevation mode, journals, and pending queue.
 #[tauri::command]
@@ -395,7 +398,13 @@ pub async fn submit_pin(
         }
     };
 
-    let plan = build_migration_plan(session_id.clone(), &local_profile, &peer_profile);
+    let mut plan = build_migration_plan(session_id.clone(), &local_profile, &peer_profile);
+    plan = tokio::task::spawn_blocking(move || {
+        refresh_running_app_warnings(&mut plan, Path::new("/proc"));
+        plan
+    })
+    .await
+    .map_err(|err| format!("failed to scan running apps: {err}"))?;
     let peer_hostname = peer_profile.hostname.clone();
 
     {
@@ -421,40 +430,75 @@ pub async fn submit_pin(
     Ok(paired_event)
 }
 
-/// 7. Returns the active cached `MigrationPlan`.
+/// 7. Returns the active cached `MigrationPlan`, refreshing live running-app warnings.
 #[tauri::command]
 pub async fn get_migration_plan(state: State<'_, AppState>) -> Result<MigrationPlan, String> {
-    let inner = state.inner.lock().await;
-    inner
-        .current_plan
-        .clone()
-        .ok_or_else(|| "no migration plan is ready yet".to_string())
+    let (mut plan, role) = {
+        let inner = state.inner.lock().await;
+        let plan = inner
+            .current_plan
+            .clone()
+            .ok_or_else(|| "no migration plan is ready yet".to_string())?;
+        (plan, inner.role)
+    };
+    if role == Some(Role::Sender) {
+        plan = tokio::task::spawn_blocking(move || {
+            refresh_running_app_warnings(&mut plan, Path::new("/proc"));
+            plan
+        })
+        .await
+        .map_err(|err| format!("failed to refresh running app warnings: {err}"))?;
+        let mut inner = state.inner.lock().await;
+        if inner
+            .current_plan
+            .as_ref()
+            .is_some_and(|p| p.session_id == plan.session_id)
+        {
+            inner.current_plan = Some(plan.clone());
+        }
+    }
+    Ok(plan)
 }
 
-/// 8. Sends `SIGTERM` to matching running locked apps (excluding PIDs <= 1 and self),
-///    then re-probes `/proc` to report remaining apps.
+/// 8. Safely sends `SIGTERM` to allowlisted locked apps present in `current_plan.running_app_warnings`
+///    whose `/proc/<pid>` owner UID matches the current user.
 #[tauri::command]
-pub async fn close_running_apps(app_ids: Vec<String>) -> Result<CloseAppsResult, String> {
-    let self_pid = std::process::id();
-    let warnings = detect_running_locked_apps(Path::new("/proc"), &app_ids);
-    let mut terminated_pids = Vec::new();
+pub async fn close_running_apps(
+    app_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<CloseAppsResult, String> {
+    let allowed_plan_ids: Vec<String> = {
+        let inner = state.inner.lock().await;
+        let plan = inner
+            .current_plan
+            .as_ref()
+            .ok_or_else(|| "no active migration plan with running app warnings".to_string())?;
+        plan.running_app_warnings
+            .iter()
+            .map(|w| w.app_id.clone())
+            .collect()
+    };
 
-    for warning in &warnings {
-        if warning.pid <= 1 || warning.pid == self_pid {
-            continue;
-        }
-        if kill(Pid::from_raw(warning.pid as i32), Signal::SIGTERM).is_ok() {
-            terminated_pids.push(warning.pid);
-        }
+    let requested = app_ids.clone();
+    let initial = tokio::task::spawn_blocking(move || {
+        close_running_apps_in_proc(Path::new("/proc"), &requested, &allowed_plan_ids)
+    })
+    .await
+    .map_err(|err| format!("failed to close running apps: {err}"))??;
+
+    if initial.terminated_pids.is_empty() {
+        return Ok(initial);
     }
 
-    if !terminated_pids.is_empty() {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let remaining = tokio::task::spawn_blocking(move || {
+        detect_running_locked_apps(Path::new("/proc"), &app_ids)
+    })
+    .await
+    .map_err(|err| format!("failed to re-check running apps: {err}"))?;
 
-    let remaining = detect_running_locked_apps(Path::new("/proc"), &app_ids);
     Ok(CloseAppsResult {
-        terminated_pids,
+        terminated_pids: initial.terminated_pids,
         remaining,
     })
 }
@@ -545,21 +589,21 @@ pub async fn submit_plan_to_receiver(
                         if plan.include_keyring {
                             match SecretServiceStore::connect(local_profile.keyring_backend).await {
                                 Ok(store) => {
-                                    let _ = write_control_frame(
-                                        &mut stream,
-                                        &ControlMessage::KeyringStatus {
-                                            present: true,
-                                            warning: None,
-                                        },
-                                    )
-                                    .await;
-                                    match send_keyring_entries(&store, &mut stream).await {
-                                        Ok(count) => sent_secrets = count,
+                                    match send_keyring_after_export(&store, &mut stream).await {
+                                        Ok((count, warning)) => {
+                                            sent_secrets = count;
+                                            if let Some(warn) = warning {
+                                                let _ = app_clone.emit(
+                                                    EVENT_TRANSFER_LOG,
+                                                    TransferLogEvent::warn(warn),
+                                                );
+                                            }
+                                        }
                                         Err(err) => {
                                             let _ = app_clone.emit(
                                                 EVENT_TRANSFER_LOG,
                                                 TransferLogEvent::warn(format!(
-                                                    "Keyring export skipped: {err}"
+                                                    "Keyring transfer failed: {err}"
                                                 )),
                                             );
                                         }
@@ -980,18 +1024,18 @@ pub async fn execute_system_layer(
     let polkit_active = detect_polkit_agent_active();
     let mode = detect_elevation_mode(is_appimage, polkit_active);
     let force_script = mode == ElevationMode::GeneratedScript;
-    let home_dir = resolve_home_dir();
+    let home_dir = resolve_home_dir()?;
     let state_dir = state.state_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || {
-        let res = apply_system_layer_with_mode(&plan, &home_dir, false, force_script)?;
+        let mut res = apply_system_layer_with_mode(&plan, &home_dir, false, force_script)?;
         if res.mode == ElevationMode::PkexecHelper && res.applied {
-            if let Ok(mut journal) = load_transaction_journal(&state_dir, &plan.session_id) {
-                journal.system_journal_path = Some(format!(
-                    "{SYSTEM_TRANSACTIONS_DIR}/{}.json",
-                    plan.session_id
-                ));
-                let _ = save_transaction_journal(&state_dir, &journal);
+            if let Err(err) = record_system_journal_path(&state_dir, &plan.session_id, &home_dir) {
+                let warn = format!(
+                    "System operations were applied, but recording system_journal_path failed: {err}"
+                );
+                res.message = format!("{} WARNING: {warn}", res.message);
+                res.warnings.push(warn);
             }
         }
         Ok::<SystemLayerResult, String>(res)
@@ -1002,90 +1046,56 @@ pub async fn execute_system_layer(
     Ok(result)
 }
 
-/// 14. Rolls back the user layer (and system layer via `pkexec` when recorded and not dry-run).
+/// 14. Rolls back the user layer (and system layer via `pkexec` when packaged + Polkit active
+///     and helper exists), always returning structured partial results and manual fallback command.
 #[tauri::command]
 pub async fn rollback_session(
     session_id: String,
     dry_run: bool,
     state: State<'_, AppState>,
-) -> Result<RollbackReport, String> {
+) -> Result<RollbackSessionResponse, String> {
     let state_dir = state.state_dir.clone();
+    let is_appimage = is_appimage_runtime();
+    let polkit_active = detect_polkit_agent_active();
+    let helper_exists = Path::new(LINMOVE_HELPER_PATH).exists();
+    let home_dir = resolve_home_dir().ok();
+
     tokio::task::spawn_blocking(move || {
-        let journal = load_transaction_journal(&state_dir, &session_id)
-            .map_err(|err| format!("failed to load rollback journal `{session_id}`: {err}"))?;
-        let report = rollback_user_layer(&journal, dry_run)
-            .map_err(|err| format!("rollback failed for `{session_id}`: {err}"))?;
-        if !dry_run && journal.system_journal_path.is_some() {
-            invoke_system_rollback(&session_id, false)
-                .map_err(|err| format!("system rollback failed for `{session_id}`: {err}"))?;
-        }
-        Ok(report)
+        execute_gui_rollback_with(
+            &state_dir,
+            &session_id,
+            dry_run,
+            is_appimage,
+            polkit_active,
+            helper_exists,
+            home_dir.as_deref(),
+            |sid| invoke_system_rollback(sid, false).map_err(|err| err.to_string()),
+        )
     })
     .await
     .map_err(|err| format!("rollback task panicked: {err}"))?
 }
 
-/// 15. Executes a queued offline session's Flatpak installs and system ops, marking it completed
-///     when all automated operations succeed.
+/// 15. Executes a queued offline session's Flatpak installs and system ops, recording installed
+///     Flatpaks in the rollback journal and preserving partial progress if system apply defers/fails.
 #[tauri::command]
 pub async fn resume_online_session(
     session_id: String,
     state: State<'_, AppState>,
 ) -> Result<ResumeOnlineResult, String> {
     let state_dir = state.state_dir.clone();
-    let home_dir = resolve_home_dir();
+    let home_dir = resolve_home_dir()?;
     let force_script = detect_elevation_mode(is_appimage_runtime(), detect_polkit_agent_active())
         == ElevationMode::GeneratedScript;
 
     tokio::task::spawn_blocking(move || {
-        let plans = load_pending_online(&state_dir)
-            .map_err(|err| format!("failed to load pending online plans: {err}"))?;
-        let plan = plans
-            .into_iter()
-            .find(|p| p.session_id == session_id)
-            .ok_or_else(|| format!("pending online session `{session_id}` not found"))?;
-
-        let mut logs = Vec::new();
-        let flatpaks_installed = if !plan.flatpaks.is_empty() {
-            let installed = run_flatpak_installs(&plan.flatpaks)?;
-            logs.push(format!("Installed {} Flatpak app(s).", installed.len()));
-            installed
-        } else {
-            Vec::new()
-        };
-
-        let mut completed = true;
-        let system_layer = if has_system_ops_payload(&plan.system_ops) {
-            let res =
-                apply_system_layer_with_mode(&plan.system_ops, &home_dir, false, force_script)?;
-            logs.push(res.message.clone());
-            if res.mode == ElevationMode::PkexecHelper && res.applied {
-                if let Ok(mut journal) = load_transaction_journal(&state_dir, &session_id) {
-                    journal.system_journal_path =
-                        Some(format!("{SYSTEM_TRANSACTIONS_DIR}/{session_id}.json"));
-                    let _ = save_transaction_journal(&state_dir, &journal);
-                }
-            } else {
-                completed = false;
-            }
-            Some(res)
-        } else {
-            None
-        };
-
-        if completed {
-            mark_pending_online_completed(&state_dir, &session_id)
-                .map_err(|err| format!("failed to clear pending session `{session_id}`: {err}"))?;
-            logs.push(format!("Session `{session_id}` marked completed."));
-        }
-
-        Ok(ResumeOnlineResult {
-            session_id,
-            flatpaks_installed,
-            system_layer,
-            completed,
-            logs,
-        })
+        execute_resume_online_with(
+            &state_dir,
+            &home_dir,
+            &session_id,
+            run_flatpak_installs,
+            |ops, home| apply_system_layer_with_mode(ops, home, false, force_script),
+        )
     })
     .await
     .map_err(|err| format!("resume-online task panicked: {err}"))?
@@ -1116,6 +1126,36 @@ async fn cancel_active_pairing(state: &State<'_, AppState>) {
     }
 }
 
+async fn reset_receiver_to_awaiting_peer(
+    state: &AppState,
+    app: &AppHandle,
+    pin_gate: &Arc<Mutex<PinGate>>,
+    reason: &str,
+) {
+    {
+        let mut inner = state.inner.lock().await;
+        inner.peer_profile = None;
+        inner.active_session_id = None;
+        inner.current_plan = None;
+        inner.paired_stream = None;
+    }
+    let (pin, remaining) = {
+        let gate = pin_gate.lock().await;
+        (gate.current_pin().to_string(), gate.remaining_attempts())
+    };
+    let event = PairingStatusEvent {
+        status: "awaiting_peer".to_string(),
+        role: Role::Receiver,
+        session_id: None,
+        pin: Some(pin),
+        remaining_attempts: Some(remaining),
+        expires_in_secs: Some(DEFAULT_PIN_TTL.as_secs()),
+        peer_hostname: None,
+        message: Some(reason.to_string()),
+    };
+    let _ = app.emit(EVENT_PAIRING_STATUS, &event);
+}
+
 async fn run_receiver_pairing_loop(
     listener: TcpListener,
     pin_gate: Arc<Mutex<PinGate>>,
@@ -1143,10 +1183,47 @@ async fn run_receiver_pairing_loop(
                 let session_id = derive_session_id(&channel.session_id_seed());
                 let mut stream = box_paired_stream(channel);
 
-                let sender_profile = match read_control_frame(&mut stream).await {
-                    Ok(ControlMessage::Profile { profile }) => *profile,
-                    _ => continue,
+                let profile_res = tokio::select! {
+                    res = tokio::time::timeout(
+                        PROFILE_EXCHANGE_TIMEOUT,
+                        read_control_frame(&mut stream),
+                    ) => res,
+                    _ = cancel_rx.changed() => return,
                 };
+                let sender_profile = match profile_res {
+                    Ok(Ok(ControlMessage::Profile { profile })) => *profile,
+                    Ok(Ok(_)) => {
+                        reset_receiver_to_awaiting_peer(
+                            &state,
+                            &app,
+                            &pin_gate,
+                            "Unexpected handshake frame from Sender. Ready for a new pairing attempt.",
+                        )
+                        .await;
+                        continue;
+                    }
+                    Ok(Err(_)) => {
+                        reset_receiver_to_awaiting_peer(
+                            &state,
+                            &app,
+                            &pin_gate,
+                            "Sender disconnected during profile exchange. Ready to pair again.",
+                        )
+                        .await;
+                        continue;
+                    }
+                    Err(_) => {
+                        reset_receiver_to_awaiting_peer(
+                            &state,
+                            &app,
+                            &pin_gate,
+                            "Timed out waiting for Sender profile. Ready to pair again.",
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+
                 if write_control_frame(
                     &mut stream,
                     &ControlMessage::Profile {
@@ -1156,6 +1233,13 @@ async fn run_receiver_pairing_loop(
                 .await
                 .is_err()
                 {
+                    reset_receiver_to_awaiting_peer(
+                        &state,
+                        &app,
+                        &pin_gate,
+                        "Failed to send Receiver profile. Ready to pair again.",
+                    )
+                    .await;
                     continue;
                 }
 
@@ -1173,28 +1257,69 @@ async fn run_receiver_pairing_loop(
                 let _ = app.emit(EVENT_PAIRING_STATUS, &paired_event);
 
                 let plan_msg = tokio::select! {
-                    res = read_control_frame(&mut stream) => res,
+                    res = tokio::time::timeout(
+                        PLAN_WAIT_TIMEOUT,
+                        read_control_frame(&mut stream),
+                    ) => res,
                     _ = cancel_rx.changed() => return,
                 };
 
-                if let Ok(ControlMessage::SubmitPlan { plan }) = plan_msg {
-                    if plan.session_id != session_id {
-                        let _ = app.emit(
-                            EVENT_TRANSFER_LOG,
-                            TransferLogEvent::error("Rejected plan with mismatched session ID."),
-                        );
-                        continue;
+                match plan_msg {
+                    Ok(Ok(ControlMessage::SubmitPlan { plan })) => {
+                        if plan.session_id != session_id {
+                            let _ = app.emit(
+                                EVENT_TRANSFER_LOG,
+                                TransferLogEvent::error(
+                                    "Rejected plan with mismatched session ID.",
+                                ),
+                            );
+                            reset_receiver_to_awaiting_peer(
+                                &state,
+                                &app,
+                                &pin_gate,
+                                "Rejected plan with mismatched session ID. Ready to pair again.",
+                            )
+                            .await;
+                            continue;
+                        }
+                        let plan_val = *plan;
+                        {
+                            let mut inner = state.inner.lock().await;
+                            inner.peer_profile = Some(sender_profile);
+                            inner.active_session_id = Some(session_id);
+                            inner.current_plan = Some(plan_val.clone());
+                            inner.paired_stream = Some(stream);
+                        }
+                        let _ = app.emit(EVENT_PLAN_READY, &plan_val);
+                        return;
                     }
-                    let plan_val = *plan;
-                    {
-                        let mut inner = state.inner.lock().await;
-                        inner.peer_profile = Some(sender_profile);
-                        inner.active_session_id = Some(session_id);
-                        inner.current_plan = Some(plan_val.clone());
-                        inner.paired_stream = Some(stream);
+                    Ok(Ok(_)) => {
+                        reset_receiver_to_awaiting_peer(
+                            &state,
+                            &app,
+                            &pin_gate,
+                            "Unexpected message while waiting for migration plan. Ready to pair again.",
+                        )
+                        .await;
                     }
-                    let _ = app.emit(EVENT_PLAN_READY, &plan_val);
-                    return;
+                    Ok(Err(_)) => {
+                        reset_receiver_to_awaiting_peer(
+                            &state,
+                            &app,
+                            &pin_gate,
+                            "Sender disconnected before submitting a migration plan. Ready to pair again.",
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        reset_receiver_to_awaiting_peer(
+                            &state,
+                            &app,
+                            &pin_gate,
+                            "Timed out waiting for migration plan from Sender. Ready to pair again.",
+                        )
+                        .await;
+                    }
                 }
             }
             Err(CryptoError::AuthenticationFailed { outcome }) => {
