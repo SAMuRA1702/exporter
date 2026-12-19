@@ -36,9 +36,7 @@ echo "==> [6/7] npm run build"
 npm run build
 
 echo "==> [7/7] Headless TTY smoke test (linmove rollback --list)"
-if [[ ! -x target/debug/linmove ]]; then
-  cargo build -p linmove
-fi
+cargo build -p linmove
 smoke_output="$(env -u DISPLAY -u WAYLAND_DISPLAY XDG_STATE_HOME="$tmp_state" target/debug/linmove rollback --list)"
 echo "$smoke_output"
 

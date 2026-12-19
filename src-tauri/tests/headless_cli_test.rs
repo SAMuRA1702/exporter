@@ -156,3 +156,41 @@ fn headless_resume_online_list_works_without_display_or_wayland() {
         "expected pending session id in stdout, got: {stdout}"
     );
 }
+
+#[test]
+fn headless_rollback_skips_system_rollback_when_system_journal_file_is_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("linmove");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let created = home_dir.join("migrated-only.txt");
+    fs::write(&created, b"temp").unwrap();
+
+    let journal = TransactionJournal {
+        session_id: "sess-missing-sys".to_string(),
+        created_at_secs: 1_700_000_789,
+        user_home: home_dir.to_string_lossy().into_owned(),
+        backups: vec![BackupRecord {
+            target_path: created.to_string_lossy().into_owned(),
+            backup_path: None,
+            created_new: true,
+        }],
+        installed_flatpaks: Vec::new(),
+        dconf_snapshot_path: None,
+        system_journal_path: Some("/nonexistent/linmove/transactions/sess-missing-sys.json".into()),
+        appimage_rollback_script: None,
+    };
+    save_transaction_journal(&state_dir, &journal).unwrap();
+
+    let out = linmove_cmd(tmp.path(), &home_dir)
+        .args(["rollback", "--session", "sess-missing-sys"])
+        .output()
+        .expect("run linmove rollback --session");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!created.exists());
+}

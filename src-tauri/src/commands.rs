@@ -8,27 +8,29 @@ use linmove_core::crypto::{
     pair_as_receiver, pair_as_sender, CryptoError, PinGate, PinGateOutcome, DEFAULT_PIN_TTL,
     MAX_PIN_ATTEMPTS,
 };
-use linmove_core::diff::{build_migration_plan, probe_local_system_profile};
+use linmove_core::de_adapter::snapshot_and_apply_gnome_dconf;
+use linmove_core::diff::{build_migration_plan, expand_transfer_items, probe_local_system_profile};
 use linmove_core::discovery::{
     detect_firewall_status, DiscoveredPeer, DiscoverySource, LanDiscovery,
 };
 use linmove_core::keyring::{receive_keyring_entries, SecretServiceStore};
 use linmove_core::model::{
-    ElevationMode, MigrationPlan, PendingOnlinePlan, Role, SystemOpsPlan, SystemProfile,
+    DeKind, ElevationMode, MigrationPlan, PendingOnlinePlan, Role, SystemOpsPlan, SystemProfile,
     TransactionJournal,
 };
 use linmove_core::offline::{
     check_internet_reachable, load_pending_online, save_pending_online,
     DEFAULT_CONNECTIVITY_ENDPOINTS,
 };
-use linmove_core::privileged::detect_elevation_mode;
+use linmove_core::privileged::{detect_elevation_mode, validate_session_id};
 use linmove_core::rollback::{
     invoke_system_rollback, list_transactions, save_transaction_journal,
     write_appimage_rollback_script, LINMOVE_HELPER_PATH,
 };
 use linmove_core::safety::{check_free_space, detect_running_locked_apps, query_available_space};
 use linmove_core::transfer::{
-    default_backup_dir, run_receiver, run_sender, ReceiverConfig, SenderConfig, TransferControl,
+    default_backup_dir, list_incomplete_sessions, run_receiver, run_sender, ReceiverConfig,
+    SenderConfig, TransferControl,
 };
 use linmove_core::user_apply::{
     cleanup_lock_files, enforce_sensitive_permissions, refresh_desktop_caches,
@@ -40,15 +42,18 @@ use tokio::sync::{watch, Mutex};
 use zeroize::Zeroizing;
 
 use crate::state::{
-    apply_system_layer_with_mode, box_paired_stream, close_running_apps_in_proc, connect_peer_tcp,
-    derive_session_id, detect_polkit_agent_active, execute_gui_rollback_with,
-    execute_resume_online_with, has_system_ops_payload, is_appimage_runtime, now_unix_secs,
-    read_control_frame, record_system_journal_path, refresh_running_app_warnings, resolve_home_dir,
-    run_flatpak_installs, send_keyring_after_export, write_control_frame, ActiveDiscovery,
-    AppState, CloseAppsResult, ControlMessage, InitialStateResponse, PairingStatusEvent,
-    ResumeOnlineResult, RollbackSessionResponse, SystemLayerResult, TransferDoneEvent,
-    TransferLogEvent, EVENT_DISCOVERY_PEER, EVENT_PAIRING_STATUS, EVENT_PLAN_READY,
-    EVENT_TRANSFER_DONE, EVENT_TRANSFER_LOG, EVENT_TRANSFER_PROGRESS,
+    apply_kde_de_staging, apply_system_layer_with_mode, box_paired_stream,
+    close_running_apps_in_proc, connect_peer_tcp, derive_session_id, detect_polkit_agent_active,
+    execute_gui_rollback_with_check, execute_resume_online_with, export_gnome_dconf_dump,
+    has_system_ops_payload, is_appimage_runtime, negotiate_session_id, now_unix_secs,
+    read_control_frame, record_installed_flatpaks_in_journal, record_system_journal_path,
+    refresh_running_app_warnings, resolve_home_dir, run_flatpak_installs,
+    send_keyring_after_export, validate_execute_system_layer_context,
+    validate_submitted_plan_for_receiver, write_control_frame, ActiveDiscovery, AppState,
+    CloseAppsResult, ControlMessage, InitialStateResponse, PairingStatusEvent, ResumeOnlineResult,
+    RollbackSessionResponse, SystemLayerResult, TransferDoneEvent, TransferLogEvent,
+    EVENT_DISCOVERY_PEER, EVENT_PAIRING_STATUS, EVENT_PLAN_READY, EVENT_TRANSFER_DONE,
+    EVENT_TRANSFER_LOG, EVENT_TRANSFER_PROGRESS,
 };
 
 const PROFILE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -70,10 +75,16 @@ pub async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStat
 
     let transactions = list_transactions(&state_dir).unwrap_or_default();
     let pending_online = load_pending_online(&state_dir).unwrap_or_default();
+    let state_dir_scan = state_dir.clone();
+    let newest_incomplete = tokio::task::spawn_blocking(move || {
+        list_incomplete_sessions(&state_dir_scan).into_iter().next()
+    })
+    .await
+    .unwrap_or(None);
 
     let mut inner = state.inner.lock().await;
     inner.local_profile = Some(profile.clone());
-    let active_session_id = inner.active_session_id.clone();
+    let active_session_id = inner.active_session_id.clone().or(newest_incomplete);
     let current_plan = inner.current_plan.clone();
 
     Ok(InitialStateResponse {
@@ -191,9 +202,11 @@ pub async fn connect_manual_ip(
 pub async fn start_pairing(
     role: Role,
     peer_addr: Option<String>,
+    resume_session_id: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PairingStatusEvent, String> {
+    let _ = resume_session_id;
     cancel_active_pairing(&state).await;
 
     match role {
@@ -215,6 +228,7 @@ pub async fn start_pairing(
                 inner.paired_stream = None;
                 inner.active_session_id = None;
                 inner.current_plan = None;
+                inner.pending_dconf_dump = None;
             }
             let event = PairingStatusEvent {
                 status: "awaiting_pin".to_string(),
@@ -267,6 +281,7 @@ pub async fn start_pairing(
                 inner.paired_stream = None;
                 inner.active_session_id = None;
                 inner.current_plan = None;
+                inner.pending_dconf_dump = None;
                 inner.pairing_cancel_tx = Some(cancel_tx);
                 inner.pairing_task = Some(task);
             }
@@ -292,6 +307,7 @@ pub async fn start_pairing(
 #[tauri::command]
 pub async fn submit_pin(
     pin: String,
+    resume_session_id: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PairingStatusEvent, String> {
@@ -374,29 +390,41 @@ pub async fn submit_pin(
         }
     };
 
-    let session_id = derive_session_id(&channel.session_id_seed());
+    let derived_session_id = derive_session_id(&channel.session_id_seed());
+    let sender_offer = resume_session_id.filter(|id| validate_session_id(id).is_ok());
     let mut stream = box_paired_stream(channel);
 
     write_control_frame(
         &mut stream,
         &ControlMessage::Profile {
             profile: Box::new(local_profile.clone()),
+            resume_session_id: sender_offer.clone(),
         },
     )
     .await
     .map_err(|err| format!("failed to send local profile: {err}"))?;
 
-    let peer_profile = match read_control_frame(&mut stream)
+    let (peer_profile, receiver_chosen) = match read_control_frame(&mut stream)
         .await
         .map_err(|err| format!("failed to receive Receiver profile: {err}"))?
     {
-        ControlMessage::Profile { profile } => *profile,
+        ControlMessage::Profile {
+            profile,
+            resume_session_id,
+        } => (*profile, resume_session_id),
         other => {
             return Err(format!(
                 "unexpected control message during profile exchange: {other:?}"
             ));
         }
     };
+
+    let sender_candidates: Vec<String> = sender_offer.into_iter().collect();
+    let session_id = negotiate_session_id(
+        &derived_session_id,
+        receiver_chosen.as_deref(),
+        &sender_candidates,
+    );
 
     let mut plan = build_migration_plan(session_id.clone(), &local_profile, &peer_profile);
     plan = tokio::task::spawn_blocking(move || {
@@ -535,10 +563,22 @@ pub async fn submit_plan_to_receiver(
         (stream, local_profile, expected)
     };
 
+    let dconf_dump = if plan.de_transfer.enabled_by_default
+        && plan.de_transfer.compatible
+        && matches!(local_profile.de, DeKind::Gnome)
+    {
+        tokio::task::spawn_blocking(export_gnome_dconf_dump)
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
+
     if let Err(err) = write_control_frame(
         &mut stream,
         &ControlMessage::SubmitPlan {
             plan: Box::new(plan.clone()),
+            dconf_dump,
         },
     )
     .await
@@ -570,11 +610,20 @@ pub async fn submit_plan_to_receiver(
                     TransferLogEvent::info("Receiver confirmed transfer. Streaming files..."),
                 );
 
+                let source_home = PathBuf::from(&local_profile.home_dir);
+                let plan_for_expand = plan.clone();
+                let source_home_for_expand = source_home.clone();
+                let expanded_items = tokio::task::spawn_blocking(move || {
+                    expand_transfer_items(&plan_for_expand, &source_home_for_expand)
+                })
+                .await
+                .unwrap_or_else(|_| plan.items.clone());
+
                 let sender_cfg = SenderConfig {
                     session_id: session_id.clone(),
                     local_hostname: local_profile.hostname.clone(),
-                    source_home: PathBuf::from(&local_profile.home_dir),
-                    items: plan.items.clone(),
+                    source_home,
+                    items: expanded_items,
                     state_dir: state_clone.state_dir.clone(),
                 };
                 let app_progress = app_clone.clone();
@@ -652,6 +701,9 @@ pub async fn submit_plan_to_receiver(
             }) => {
                 let mut inner = state_clone.inner.lock().await;
                 inner.transfer_control_tx = None;
+                inner.paired_stream = None;
+                inner.active_session_id = None;
+                inner.current_plan = None;
                 let done = TransferDoneEvent {
                     session_id,
                     role: Role::Sender,
@@ -750,13 +802,15 @@ pub async fn confirm_and_start_transfer(
         )
     })?;
 
-    let mut stream = {
+    let (mut stream, pending_dconf_dump) = {
         let mut inner = state.inner.lock().await;
         inner.current_plan = Some(resolved_plan.clone());
-        inner
+        let dconf = inner.pending_dconf_dump.take();
+        let stream = inner
             .paired_stream
             .take()
-            .ok_or_else(|| "paired transport stream is unavailable".to_string())?
+            .ok_or_else(|| "paired transport stream is unavailable".to_string())?;
+        (stream, dconf)
     };
 
     if let Err(err) = write_control_frame(
@@ -783,6 +837,7 @@ pub async fn confirm_and_start_transfer(
     let app_clone = app.clone();
     tokio::spawn(async move {
         let backup_dir = default_backup_dir(&dest_home);
+        let backup_dir_for_dconf = backup_dir.clone();
         let receiver_cfg = ReceiverConfig {
             session_id: session_id.clone(),
             local_hostname: local_profile.hostname.clone(),
@@ -883,6 +938,96 @@ pub async fn confirm_and_start_transfer(
                     let _ = app_clone.emit(EVENT_TRANSFER_LOG, &log);
                 }
 
+                // Safe DE apply on Receiver when DE transfer is enabled and compatible.
+                let mut dconf_snapshot_path: Option<String> = None;
+                if resolved_plan.de_transfer.enabled_by_default
+                    && resolved_plan.de_transfer.compatible
+                {
+                    if matches!(local_profile.de, DeKind::KdePlasma { .. })
+                        && resolved_plan.de_transfer.apply_on_next_login
+                    {
+                        let state_dir_de = state_clone.state_dir.clone();
+                        let dest_home_de = dest_home.clone();
+                        let sid_de = session_id.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            apply_kde_de_staging(&state_dir_de, &dest_home_de, &sid_de)
+                        })
+                        .await
+                        {
+                            Ok(Ok(staged)) => {
+                                let _ = app_clone.emit(
+                                    EVENT_TRANSFER_LOG,
+                                    TransferLogEvent::info(format!(
+                                        "Staged {} KDE Plasma config(s) for next-login application.",
+                                        staged.len()
+                                    )),
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                let _ = app_clone.emit(
+                                    EVENT_TRANSFER_LOG,
+                                    TransferLogEvent::warn(format!(
+                                        "KDE DE next-login staging warning: {err}"
+                                    )),
+                                );
+                            }
+                            Err(err) => {
+                                let _ = app_clone.emit(
+                                    EVENT_TRANSFER_LOG,
+                                    TransferLogEvent::warn(format!(
+                                        "KDE DE staging task failed: {err}"
+                                    )),
+                                );
+                            }
+                        }
+                    } else if matches!(local_profile.de, DeKind::Gnome) {
+                        if let Some(raw_dump) = pending_dconf_dump {
+                            let snap_path = backup_dir_for_dconf
+                                .join(&session_id)
+                                .join("dconf-snapshot.ini");
+                            let snap_path_clone = snap_path.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                snapshot_and_apply_gnome_dconf(&snap_path_clone, &raw_dump)
+                            })
+                            .await
+                            {
+                                Ok(Ok(res)) => {
+                                    dconf_snapshot_path =
+                                        Some(res.snapshot_path.to_string_lossy().into_owned());
+                                    let _ = app_clone.emit(
+                                        EVENT_TRANSFER_LOG,
+                                        TransferLogEvent::info(if res.applied {
+                                            "Applied filtered GNOME dconf settings (pre-migration snapshot saved)."
+                                        } else {
+                                            "Saved GNOME dconf pre-migration snapshot (no applicable keys to load)."
+                                        }),
+                                    );
+                                }
+                                Ok(Err(err)) => {
+                                    if snap_path.is_file() {
+                                        dconf_snapshot_path =
+                                            Some(snap_path.to_string_lossy().into_owned());
+                                    }
+                                    let _ = app_clone.emit(
+                                        EVENT_TRANSFER_LOG,
+                                        TransferLogEvent::warn(format!(
+                                            "GNOME dconf apply warning: {err}"
+                                        )),
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ = app_clone.emit(
+                                        EVENT_TRANSFER_LOG,
+                                        TransferLogEvent::warn(format!(
+                                            "GNOME dconf task failed: {err}"
+                                        )),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Write AppImage TTY rollback script when applicable.
                 let rollback_script_path = std::env::var_os("APPIMAGE")
                     .filter(|v| !v.is_empty())
@@ -899,7 +1044,7 @@ pub async fn confirm_and_start_transfer(
                     user_home: local_profile.home_dir.clone(),
                     backups: summary.backups.clone(),
                     installed_flatpaks: Vec::new(),
-                    dconf_snapshot_path: None,
+                    dconf_snapshot_path,
                     system_journal_path: None,
                     appimage_rollback_script: rollback_script_path.clone(),
                 };
@@ -910,7 +1055,7 @@ pub async fn confirm_and_start_transfer(
                     );
                 }
 
-                // Queue deferred online steps when offline.
+                // Execute online Flatpak installs when reachable, or queue deferred online plan when offline.
                 let needs_online = !resolved_plan.flatpaks.is_empty()
                     || has_system_ops_payload(&resolved_plan.system_ops);
                 let mut queued_online = false;
@@ -923,7 +1068,61 @@ pub async fn confirm_and_start_transfer(
                     })
                     .await
                     .unwrap_or(false);
-                    if !reachable {
+                    if reachable {
+                        if !resolved_plan.flatpaks.is_empty() {
+                            let flatpaks_to_install = resolved_plan.flatpaks.clone();
+                            let install_res = tokio::task::spawn_blocking(move || {
+                                run_flatpak_installs(&flatpaks_to_install)
+                            })
+                            .await
+                            .map_err(|err| format!("Flatpak install task failed: {err}"))
+                            .and_then(|inner| inner);
+
+                            match install_res {
+                                Ok(installed) => {
+                                    if let Err(err) = record_installed_flatpaks_in_journal(
+                                        &state_clone.state_dir,
+                                        &session_id,
+                                        &dest_home,
+                                        &installed,
+                                    ) {
+                                        let _ = app_clone.emit(
+                                            EVENT_TRANSFER_LOG,
+                                            TransferLogEvent::warn(format!(
+                                                "Installed Flatpak(s), but failed to update rollback journal: {err}"
+                                            )),
+                                        );
+                                    } else {
+                                        let _ = app_clone.emit(
+                                            EVENT_TRANSFER_LOG,
+                                            TransferLogEvent::info(format!(
+                                                "Installed {} Flatpak app(s).",
+                                                installed.len()
+                                            )),
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = app_clone.emit(
+                                        EVENT_TRANSFER_LOG,
+                                        TransferLogEvent::warn(format!(
+                                            "Flatpak install failed (queued for resume-online): {err}"
+                                        )),
+                                    );
+                                    let pending = PendingOnlinePlan {
+                                        session_id: session_id.clone(),
+                                        created_at_secs: now_unix_secs(),
+                                        flatpaks: resolved_plan.flatpaks.clone(),
+                                        system_ops: resolved_plan.system_ops.clone(),
+                                    };
+                                    if save_pending_online(&state_clone.state_dir, &pending).is_ok()
+                                    {
+                                        queued_online = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
                         let pending = PendingOnlinePlan {
                             session_id: session_id.clone(),
                             created_at_secs: now_unix_secs(),
@@ -1020,6 +1219,17 @@ pub async fn execute_system_layer(
     plan: SystemOpsPlan,
     state: State<'_, AppState>,
 ) -> Result<SystemLayerResult, String> {
+    let local_profile = ensure_local_profile(&state).await?;
+    let active_session_id = {
+        let inner = state.inner.lock().await;
+        inner.active_session_id.clone()
+    };
+    validate_execute_system_layer_context(
+        &plan,
+        active_session_id.as_deref(),
+        &local_profile.username,
+    )?;
+
     let is_appimage = is_appimage_runtime();
     let polkit_active = detect_polkit_agent_active();
     let mode = detect_elevation_mode(is_appimage, polkit_active);
@@ -1029,10 +1239,12 @@ pub async fn execute_system_layer(
 
     let result = tokio::task::spawn_blocking(move || {
         let mut res = apply_system_layer_with_mode(&plan, &home_dir, false, force_script)?;
-        if res.mode == ElevationMode::PkexecHelper && res.applied {
+        if (res.mode == ElevationMode::PkexecHelper && res.applied)
+            || res.mode == ElevationMode::GeneratedScript
+        {
             if let Err(err) = record_system_journal_path(&state_dir, &plan.session_id, &home_dir) {
                 let warn = format!(
-                    "System operations were applied, but recording system_journal_path failed: {err}"
+                    "System operations processed, but recording system_journal_path failed: {err}"
                 );
                 res.message = format!("{} WARNING: {warn}", res.message);
                 res.warnings.push(warn);
@@ -1061,7 +1273,7 @@ pub async fn rollback_session(
     let home_dir = resolve_home_dir().ok();
 
     tokio::task::spawn_blocking(move || {
-        execute_gui_rollback_with(
+        execute_gui_rollback_with_check(
             &state_dir,
             &session_id,
             dry_run,
@@ -1069,6 +1281,7 @@ pub async fn rollback_session(
             polkit_active,
             helper_exists,
             home_dir.as_deref(),
+            |p| p.exists(),
             |sid| invoke_system_rollback(sid, false).map_err(|err| err.to_string()),
         )
     })
@@ -1099,6 +1312,48 @@ pub async fn resume_online_session(
     })
     .await
     .map_err(|err| format!("resume-online task panicked: {err}"))?
+}
+
+/// 16. Rejects the pending migration plan on Receiver, sends `ConfirmTransfer { accepted: false }`,
+///     and resets Receiver state cleanly so another session can be started.
+#[tauri::command]
+pub async fn reject_transfer(
+    reason: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    cancel_active_pairing(&state).await;
+
+    let stream = {
+        let mut inner = state.inner.lock().await;
+        inner.role = None;
+        inner.peer_profile = None;
+        inner.selected_peer = None;
+        inner.selected_peer_addr = None;
+        inner.active_session_id = None;
+        inner.current_plan = None;
+        inner.pending_dconf_dump = None;
+        inner.transfer_control_tx = None;
+        inner.paired_stream.take()
+    };
+
+    let msg_reason = reason.unwrap_or_else(|| "Transfer rejected by Receiver.".to_string());
+    if let Some(mut stream) = stream {
+        let _ = write_control_frame(
+            &mut stream,
+            &ControlMessage::ConfirmTransfer {
+                accepted: false,
+                reason: Some(msg_reason.clone()),
+            },
+        )
+        .await;
+    }
+
+    let _ = app.emit(
+        EVENT_TRANSFER_LOG,
+        TransferLogEvent::info(format!("Receiver rejected transfer: {msg_reason}")),
+    );
+    Ok(())
 }
 
 async fn ensure_local_profile(state: &State<'_, AppState>) -> Result<SystemProfile, String> {
@@ -1137,6 +1392,7 @@ async fn reset_receiver_to_awaiting_peer(
         inner.peer_profile = None;
         inner.active_session_id = None;
         inner.current_plan = None;
+        inner.pending_dconf_dump = None;
         inner.paired_stream = None;
     }
     let (pin, remaining) = {
@@ -1180,7 +1436,7 @@ async fn run_receiver_pairing_loop(
 
         match pair_res {
             Ok(channel) => {
-                let session_id = derive_session_id(&channel.session_id_seed());
+                let derived_session_id = derive_session_id(&channel.session_id_seed());
                 let mut stream = box_paired_stream(channel);
 
                 let profile_res = tokio::select! {
@@ -1190,8 +1446,11 @@ async fn run_receiver_pairing_loop(
                     ) => res,
                     _ = cancel_rx.changed() => return,
                 };
-                let sender_profile = match profile_res {
-                    Ok(Ok(ControlMessage::Profile { profile })) => *profile,
+                let (sender_profile, sender_offer) = match profile_res {
+                    Ok(Ok(ControlMessage::Profile {
+                        profile,
+                        resume_session_id,
+                    })) => (*profile, resume_session_id),
                     Ok(Ok(_)) => {
                         reset_receiver_to_awaiting_peer(
                             &state,
@@ -1224,10 +1483,22 @@ async fn run_receiver_pairing_loop(
                     }
                 };
 
+                let state_dir_scan = state.state_dir.clone();
+                let receiver_incomplete =
+                    tokio::task::spawn_blocking(move || list_incomplete_sessions(&state_dir_scan))
+                        .await
+                        .unwrap_or_default();
+                let session_id = negotiate_session_id(
+                    &derived_session_id,
+                    sender_offer.as_deref(),
+                    &receiver_incomplete,
+                );
+
                 if write_control_frame(
                     &mut stream,
                     &ControlMessage::Profile {
                         profile: Box::new(local_profile.clone()),
+                        resume_session_id: Some(session_id.clone()),
                     },
                 )
                 .await
@@ -1265,19 +1536,29 @@ async fn run_receiver_pairing_loop(
                 };
 
                 match plan_msg {
-                    Ok(Ok(ControlMessage::SubmitPlan { plan })) => {
-                        if plan.session_id != session_id {
+                    Ok(Ok(ControlMessage::SubmitPlan { plan, dconf_dump })) => {
+                        if let Err(reason) = validate_submitted_plan_for_receiver(
+                            &plan,
+                            &session_id,
+                            &local_profile.username,
+                        ) {
+                            let _ = write_control_frame(
+                                &mut stream,
+                                &ControlMessage::ConfirmTransfer {
+                                    accepted: false,
+                                    reason: Some(reason.clone()),
+                                },
+                            )
+                            .await;
                             let _ = app.emit(
                                 EVENT_TRANSFER_LOG,
-                                TransferLogEvent::error(
-                                    "Rejected plan with mismatched session ID.",
-                                ),
+                                TransferLogEvent::error(format!("Rejected plan: {reason}")),
                             );
                             reset_receiver_to_awaiting_peer(
                                 &state,
                                 &app,
                                 &pin_gate,
-                                "Rejected plan with mismatched session ID. Ready to pair again.",
+                                &format!("Rejected plan ({reason}). Ready to pair again."),
                             )
                             .await;
                             continue;
@@ -1288,6 +1569,7 @@ async fn run_receiver_pairing_loop(
                             inner.peer_profile = Some(sender_profile);
                             inner.active_session_id = Some(session_id);
                             inner.current_plan = Some(plan_val.clone());
+                            inner.pending_dconf_dump = dconf_dump;
                             inner.paired_stream = Some(stream);
                         }
                         let _ = app.emit(EVENT_PLAN_READY, &plan_val);

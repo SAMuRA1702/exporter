@@ -2,16 +2,18 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use linmove_core::de_adapter::{generate_kde_next_login_unit, stage_kde_configs};
 use linmove_core::discovery::{AdvertiseHandle, BrowseHandle, DiscoveredPeer, TRANSFER_TCP_PORT};
 use linmove_core::hardware::probe_local_gpus;
 use linmove_core::keyring::{send_keyring_entries, KeyringError, KeyringStore, SecretEntry};
@@ -20,18 +22,20 @@ use linmove_core::model::{
     PendingOnlinePlan, Role, RunningAppWarning, SystemOpsPlan, SystemProfile, TransactionJournal,
 };
 use linmove_core::offline::{
-    load_pending_online, mark_pending_online_completed, save_pending_online,
+    is_valid_flatpak_id, load_pending_online, mark_pending_online_completed, save_pending_online,
 };
 use linmove_core::privileged::{
-    detect_elevation_mode, validate_system_ops_plan, write_apply_script, SYSTEM_TRANSACTIONS_DIR,
+    detect_elevation_mode, validate_session_id, validate_system_ops_plan, write_apply_script,
+    SYSTEM_TRANSACTIONS_DIR,
 };
 use linmove_core::rollback::{
     load_transaction_journal, rollback_user_layer, save_transaction_journal,
     write_appimage_rollback_script, RollbackError, RollbackReport, TransactionSummary,
-    LINMOVE_HELPER_PATH,
+    LINMOVE_HELPER_PATH, MAX_DCONF_SNAPSHOT_BYTES,
 };
-use linmove_core::safety::detect_running_locked_apps;
+use linmove_core::safety::{check_excluded, detect_running_locked_apps, validate_target_path};
 use linmove_core::transfer::{TransferControl, TransferSummary};
+use nix::fcntl::OFlag;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::{getuid, Pid};
 use serde::{Deserialize, Serialize};
@@ -247,9 +251,13 @@ pub struct ResumeOnlineResult {
 pub enum ControlMessage {
     Profile {
         profile: Box<SystemProfile>,
+        #[serde(default)]
+        resume_session_id: Option<String>,
     },
     SubmitPlan {
         plan: Box<MigrationPlan>,
+        #[serde(default)]
+        dconf_dump: Option<String>,
     },
     ConfirmTransfer {
         accepted: bool,
@@ -306,6 +314,7 @@ pub struct AppStateInner {
     pub selected_peer_addr: Option<SocketAddr>,
     pub active_session_id: Option<String>,
     pub current_plan: Option<MigrationPlan>,
+    pub pending_dconf_dump: Option<String>,
     pub paired_stream: Option<BoxedPairedStream>,
     pub discovery: Option<ActiveDiscovery>,
     pub pairing_cancel_tx: Option<watch::Sender<bool>>,
@@ -328,6 +337,7 @@ impl AppState {
                 selected_peer_addr: None,
                 active_session_id: None,
                 current_plan: None,
+                pending_dconf_dump: None,
                 paired_stream: None,
                 discovery: None,
                 pairing_cancel_tx: None,
@@ -357,6 +367,22 @@ pub fn derive_session_id(seed: &[u8; 32]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+/// Negotiates a persistent session ID between Sender and Receiver:
+/// reuses `sender_offer` only if it passes `validate_session_id` AND matches an incomplete
+/// session known to Receiver; otherwise falls back to the freshly `derived` session ID.
+pub fn negotiate_session_id(
+    derived: &str,
+    sender_offer: Option<&str>,
+    receiver_sessions: &[String],
+) -> String {
+    if let Some(offer) = sender_offer {
+        if validate_session_id(offer).is_ok() && receiver_sessions.iter().any(|s| s == offer) {
+            return offer.to_string();
+        }
+    }
+    derived.to_string()
 }
 
 /// Writes a length-prefixed JSON [`ControlMessage`] over an encrypted TLS stream.
@@ -492,8 +518,14 @@ pub fn apply_webkit_wayland_nvidia_fallback() {
     }
 }
 
-/// Executes non-interactive Flatpak installs via argv-only `Command` calls.
+/// Executes non-interactive Flatpak installs via argv-only `Command` calls,
+/// strictly validating every application ID before constructing or running commands.
 pub fn run_flatpak_installs(apps: &[FlatpakApp]) -> Result<Vec<String>, String> {
+    for app in apps {
+        if !is_valid_flatpak_id(&app.id) {
+            return Err(format!("invalid Flatpak application ID `{}`", app.id));
+        }
+    }
     let cmds = linmove_core::apps_adapter::flatpak_install_commands(apps, false);
     let mut installed = Vec::with_capacity(apps.len());
     for (app, argv) in apps.iter().zip(cmds.iter()) {
@@ -856,6 +888,9 @@ where
         logs.push(res.message.clone());
         if res.mode == ElevationMode::PkexecHelper && res.applied {
             record_system_journal_path(state_dir, session_id, home_dir)?;
+        } else if res.mode == ElevationMode::GeneratedScript {
+            record_system_journal_path(state_dir, session_id, home_dir)?;
+            completed = false;
         } else {
             completed = false;
         }
@@ -899,13 +934,49 @@ pub fn execute_gui_rollback_with<F>(
 where
     F: FnOnce(&str) -> Result<(), String>,
 {
+    execute_gui_rollback_with_check(
+        state_dir,
+        session_id,
+        dry_run,
+        is_appimage,
+        polkit_active,
+        helper_exists,
+        home_dir,
+        |_| true,
+        run_system_rollback,
+    )
+}
+
+/// Variant of [`execute_gui_rollback_with`] accepting a `system_journal_exists` predicate so
+/// callers only invoke system rollback when the referenced `/var/lib/linmove/transactions/*.json`
+/// file actually exists on disk.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_gui_rollback_with_check<F, J>(
+    state_dir: &Path,
+    session_id: &str,
+    dry_run: bool,
+    is_appimage: bool,
+    polkit_active: bool,
+    helper_exists: bool,
+    home_dir: Option<&Path>,
+    system_journal_exists: J,
+    run_system_rollback: F,
+) -> Result<RollbackSessionResponse, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+    J: FnOnce(&Path) -> bool,
+{
     let journal = load_transaction_journal(state_dir, session_id)
         .map_err(|err| format!("failed to load rollback journal `{session_id}`: {err}"))?;
     let user_report = rollback_user_layer(&journal, dry_run)
         .map_err(|err| format!("rollback failed for `{session_id}`: {err}"))?;
 
     let mut rollback_script_path = journal.appimage_rollback_script.clone();
-    if journal.system_journal_path.is_none() {
+    let has_live_sys_journal = journal
+        .system_journal_path
+        .as_deref()
+        .is_some_and(|p| system_journal_exists(Path::new(p)));
+    if !has_live_sys_journal {
         return Ok(RollbackSessionResponse {
             user_report,
             system_rolled_back: false,
@@ -1053,6 +1124,205 @@ pub async fn connect_peer_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection to peer timed out"))?
 }
 
+/// Validates that `execute_system_layer` operates on the active session (if any)
+/// and strictly targets the local Receiver user account.
+pub fn validate_execute_system_layer_context(
+    plan: &SystemOpsPlan,
+    active_session_id: Option<&str>,
+    local_username: &str,
+) -> Result<(), String> {
+    if let Some(active) = active_session_id {
+        if plan.session_id != active {
+            return Err(format!(
+                "system ops session_id `{}` does not match active session `{active}`",
+                plan.session_id
+            ));
+        }
+    }
+    if plan.target_username != local_username {
+        return Err(format!(
+            "system ops target_username `{}` does not match local user `{local_username}`",
+            plan.target_username
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an incoming `SubmitPlan` on Receiver for matching session ID and target username.
+pub fn validate_submitted_plan_for_receiver(
+    plan: &MigrationPlan,
+    expected_session_id: &str,
+    local_username: &str,
+) -> Result<(), String> {
+    if plan.session_id != expected_session_id {
+        return Err(format!(
+            "plan session_id `{}` does not match active session `{expected_session_id}`",
+            plan.session_id
+        ));
+    }
+    if plan.system_ops.target_username != local_username {
+        return Err(format!(
+            "plan target_username `{}` does not match Receiver user `{local_username}`",
+            plan.system_ops.target_username
+        ));
+    }
+    Ok(())
+}
+
+/// Exports the local GNOME `dconf dump /` text snapshot up to `MAX_DCONF_SNAPSHOT_BYTES`.
+pub fn export_gnome_dconf_dump() -> Option<String> {
+    let output = Command::new("dconf")
+        .args(["dump", "/"])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.len() > MAX_DCONF_SNAPSHOT_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+static UNIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Stages KDE `plasma*`, `kwinrc`, `kdeglobals`, and `kglobalshortcutsrc` files from
+/// `<dest_home>/.config` into `<state_dir>/de-staging/<session_id>` and writes
+/// `~/.config/systemd/user/linmove-apply-de.service` for safe next-login application.
+pub fn apply_kde_de_staging(
+    state_dir: &Path,
+    dest_home: &Path,
+    session_id: &str,
+) -> Result<Vec<PathBuf>, String> {
+    validate_session_id(session_id).map_err(|e| format!("invalid session_id: {e}"))?;
+    let canonical_home = fs::canonicalize(dest_home)
+        .map_err(|e| format!("failed to canonicalize home `{}`: {e}", dest_home.display()))?;
+    let config_dir = validate_target_path(&canonical_home, Path::new(".config"))
+        .map_err(|e| format!("unsafe .config path: {e}"))?;
+
+    let mut config_files: Vec<(String, Vec<u8>)> = Vec::new();
+    if config_dir.is_dir() {
+        let entries = fs::read_dir(&config_dir)
+            .map_err(|e| format!("failed to read `{}`: {e}", config_dir.display()))?;
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
+            .collect();
+        names.sort();
+
+        for name in names {
+            let is_kde_target = matches!(
+                name.as_str(),
+                "kwinrc" | "kdeglobals" | "kglobalshortcutsrc"
+            ) || name.starts_with("plasma");
+            if !is_kde_target {
+                continue;
+            }
+            let rel = PathBuf::from(".config").join(&name);
+            if check_excluded(&rel).is_some() {
+                continue;
+            }
+            let Ok(resolved) = validate_target_path(&canonical_home, &rel) else {
+                continue;
+            };
+            let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    OFlag::O_NOFOLLOW.bits() | OFlag::O_NONBLOCK.bits() | OFlag::O_CLOEXEC.bits(),
+                )
+                .open(&resolved)
+            else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if file
+                .take((MAX_DCONF_SNAPSHOT_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && bytes.len() <= MAX_DCONF_SNAPSHOT_BYTES
+            {
+                config_files.push((name, bytes));
+            }
+        }
+    }
+
+    let staging_dir = state_dir.join("de-staging").join(session_id);
+    let staged = stage_kde_configs(&staging_dir, &config_files)
+        .map_err(|e| format!("failed to stage KDE configs: {e}"))?;
+    let unit_contents = generate_kde_next_login_unit(&staging_dir, &canonical_home)
+        .map_err(|e| format!("failed to generate KDE next-login unit: {e}"))?;
+
+    let systemd_user_rel = Path::new(".config/systemd/user");
+    let systemd_user_dir = validate_target_path(&canonical_home, systemd_user_rel)
+        .map_err(|e| format!("unsafe systemd user unit directory: {e}"))?;
+    fs::create_dir_all(&systemd_user_dir)
+        .map_err(|e| format!("failed to create `{}`: {e}", systemd_user_dir.display()))?;
+    let unit_rel = systemd_user_rel.join("linmove-apply-de.service");
+    let unit_path = validate_target_path(&canonical_home, &unit_rel)
+        .map_err(|e| format!("unsafe systemd user unit path: {e}"))?;
+
+    if let Ok(meta) = fs::symlink_metadata(&unit_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to overwrite non-regular file `{}`",
+                unit_path.display()
+            ));
+        }
+    }
+
+    let seq = UNIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = systemd_user_dir.join(format!(
+        ".linmove-apply-de.service.tmp-{}-{seq}",
+        std::process::id()
+    ));
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to create unit temp file: {e}"))?;
+    let write_res = (|| -> io::Result<()> {
+        tmp_file.write_all(unit_contents.as_bytes())?;
+        tmp_file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write systemd unit: {err}"));
+    }
+    if let Err(err) = fs::rename(&tmp_path, &unit_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to install systemd unit: {err}"));
+    }
+
+    // Best-effort enablement; harmless in headless/test environments without a user D-Bus session.
+    let _ = Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("systemctl")
+        .args(["--user", "enable", "linmove-apply-de.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    Ok(staged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1106,11 +1376,18 @@ mod tests {
         let profile = SystemProfile::sample_for_test(DistroFamily::DebianApt, DeKind::Gnome);
         let msg = ControlMessage::Profile {
             profile: Box::new(profile.clone()),
+            resume_session_id: Some("sess-resume-01".to_string()),
         };
         write_control_frame(&mut tx, &msg).await.unwrap();
         let decoded = read_control_frame(&mut rx).await.unwrap();
         match decoded {
-            ControlMessage::Profile { profile: got } => assert_eq!(*got, profile),
+            ControlMessage::Profile {
+                profile: got,
+                resume_session_id,
+            } => {
+                assert_eq!(*got, profile);
+                assert_eq!(resume_session_id.as_deref(), Some("sess-resume-01"));
+            }
             other => panic!("unexpected decoded message: {other:?}"),
         }
 
@@ -1402,5 +1679,138 @@ mod tests {
             j.system_journal_path.as_deref(),
             Some("/var/lib/linmove/transactions/sess-new-001.json")
         );
+    }
+
+    #[test]
+    fn negotiate_session_id_reuses_matching_valid_incomplete_session_only() {
+        let receiver_sessions = vec![
+            "sess-incomplete-1".to_string(),
+            "sess-incomplete-2".to_string(),
+        ];
+        assert_eq!(
+            negotiate_session_id(
+                "sess-derived",
+                Some("sess-incomplete-2"),
+                &receiver_sessions
+            ),
+            "sess-incomplete-2"
+        );
+        assert_eq!(
+            negotiate_session_id("sess-derived", Some("sess-unknown"), &receiver_sessions),
+            "sess-derived"
+        );
+        assert_eq!(
+            negotiate_session_id("sess-derived", Some("../bad"), &["../bad".to_string()]),
+            "sess-derived"
+        );
+        assert_eq!(
+            negotiate_session_id("sess-derived", None, &receiver_sessions),
+            "sess-derived"
+        );
+    }
+
+    #[test]
+    fn run_flatpak_installs_rejects_flag_injection_before_spawning() {
+        for bad in ["--installation=foo", "-v.bar"] {
+            let apps = vec![FlatpakApp {
+                id: bad.to_string(),
+                scope: linmove_core::model::FlatpakScope::User,
+                data_bytes: 0,
+            }];
+            let err = run_flatpak_installs(&apps).unwrap_err();
+            assert!(err.contains(bad), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn execute_gui_rollback_skips_system_rollback_when_system_journal_file_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let journal = linmove_core::model::TransactionJournal {
+            session_id: "sess-no-sys".to_string(),
+            created_at_secs: 1_700_000_003,
+            user_home: home_dir.to_string_lossy().into_owned(),
+            backups: Vec::new(),
+            installed_flatpaks: Vec::new(),
+            dconf_snapshot_path: None,
+            system_journal_path: Some(
+                tmp.path()
+                    .join("nonexistent-sys.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            appimage_rollback_script: None,
+        };
+        linmove_core::rollback::save_transaction_journal(&state_dir, &journal).unwrap();
+
+        let resp = execute_gui_rollback_with_check(
+            &state_dir,
+            "sess-no-sys",
+            false,
+            false,
+            true,
+            true,
+            Some(&home_dir),
+            |p| p.exists(),
+            |_sid| {
+                panic!("must not invoke system rollback when system journal file does not exist")
+            },
+        )
+        .unwrap();
+
+        assert!(!resp.system_rolled_back);
+        assert!(resp.manual_command.is_none());
+        assert!(resp.system_error.is_none());
+    }
+
+    #[test]
+    fn apply_kde_de_staging_stages_plasma_configs_and_writes_user_unit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(home_dir.join(".config")).unwrap();
+
+        std::fs::write(home_dir.join(".config/kdeglobals"), b"[General]\n").unwrap();
+        std::fs::write(home_dir.join(".config/kwinrc"), b"[Windows]\n").unwrap();
+        std::fs::write(home_dir.join(".config/kglobalshortcutsrc"), b"[kwin]\n").unwrap();
+        std::fs::write(home_dir.join(".config/plasmashellrc"), b"[PlasmaViews]\n").unwrap();
+        std::fs::write(home_dir.join(".config/unrelated.conf"), b"skip").unwrap();
+
+        let staged = apply_kde_de_staging(&state_dir, &home_dir, "sess-kde-1").unwrap();
+        assert_eq!(staged.len(), 4);
+
+        let staging_dir = state_dir.join("de-staging/sess-kde-1");
+        assert!(staging_dir.join("kdeglobals").is_file());
+        assert!(staging_dir.join("kwinrc").is_file());
+        assert!(staging_dir.join("kglobalshortcutsrc").is_file());
+        assert!(staging_dir.join("plasmashellrc").is_file());
+        assert!(!staging_dir.join("unrelated.conf").exists());
+
+        let unit_path = home_dir.join(".config/systemd/user/linmove-apply-de.service");
+        assert!(unit_path.is_file());
+        let unit = std::fs::read_to_string(&unit_path).unwrap();
+        assert!(unit.contains(&staging_dir.display().to_string()));
+        assert!(unit.contains("plasma-plasmashell.service"));
+    }
+
+    #[test]
+    fn validate_execute_system_layer_and_submitted_plan_reject_mismatches() {
+        let mut ops = SystemOpsPlan::empty("sess-active".to_string());
+        ops.target_username = "alice".to_string();
+
+        assert!(validate_execute_system_layer_context(&ops, Some("sess-active"), "alice").is_ok());
+        assert!(validate_execute_system_layer_context(&ops, None, "alice").is_ok());
+        assert!(validate_execute_system_layer_context(&ops, Some("sess-other"), "alice").is_err());
+        assert!(validate_execute_system_layer_context(&ops, Some("sess-active"), "bob").is_err());
+
+        let mut plan = MigrationPlan::empty("sess-active".to_string());
+        plan.system_ops.target_username = "bob".to_string();
+        assert!(validate_submitted_plan_for_receiver(&plan, "sess-active", "alice").is_err());
+        plan.system_ops.target_username = "alice".to_string();
+        assert!(validate_submitted_plan_for_receiver(&plan, "sess-active", "alice").is_ok());
+        assert!(validate_submitted_plan_for_receiver(&plan, "sess-other", "alice").is_err());
     }
 }

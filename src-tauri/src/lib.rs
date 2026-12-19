@@ -28,6 +28,7 @@ pub fn run_gui() {
             commands::execute_system_layer,
             commands::rollback_session,
             commands::resume_online_session,
+            commands::reject_transfer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LinMove Tauri application");

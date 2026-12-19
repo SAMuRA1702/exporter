@@ -165,15 +165,18 @@ fn run_rollback_session(state_dir: &Path, session_id: &str, dry_run: bool) -> Re
         eprintln!("warning: {warning}");
     }
 
-    if journal.system_journal_path.is_some() {
-        if dry_run {
-            println!(
-                "System rollback would execute: sudo /usr/libexec/linmove-helper --rollback {session_id}"
-            );
-        } else {
-            invoke_system_rollback(session_id, true)
-                .map_err(|err| format!("system-layer rollback failed for `{session_id}`: {err}"))?;
-            println!("System-layer rollback completed for session `{session_id}`.");
+    if let Some(sys_journal_path) = journal.system_journal_path.as_deref() {
+        if Path::new(sys_journal_path).exists() {
+            if dry_run {
+                println!(
+                    "System rollback would execute: sudo /usr/libexec/linmove-helper --rollback {session_id}"
+                );
+            } else {
+                invoke_system_rollback(session_id, true).map_err(|err| {
+                    format!("system-layer rollback failed for `{session_id}`: {err}")
+                })?;
+                println!("System-layer rollback completed for session `{session_id}`.");
+            }
         }
     }
 
