@@ -2,18 +2,25 @@
 //! Arch `nvidia-dkms`/`nvidia`), `/etc/modprobe.d/*` backup/restore, and `initramfs` rebuild.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+
+use nix::errno::Errno;
+use nix::fcntl::{AtFlags, OFlag};
+use nix::sys::stat::{fstatat, Mode, SFlag};
 
 use linmove_core::model::DistroFamily;
 use linmove_core::privileged::{
     validate_gpu_driver_action, validate_package_name, validate_session_id, GpuDriverAction,
-    GpuRollbackRecord, InitramfsTool, SystemFileRecord,
+    GpuRollbackRecord, InitramfsTool, SystemFileRecord, SystemTransactionJournal,
 };
 
 use crate::system_ops::{
-    backup_existing_file, ensure_managed_dir, remove_native_packages,
-    restore_or_remove_file_record, CommandExecutor, CommandSpec, HelperError, HelperPaths,
+    backup_existing_file, ensure_managed_dir, open_subdir_nofollow, parse_dpkg_query_installed,
+    remove_native_packages, restore_or_remove_file_record, validate_modprobe_file_record,
+    CommandExecutor, CommandSpec, HelperError, HelperPaths,
 };
 
 /// Result of installing a GPU driver and snapshotting `/etc/modprobe.d/*`.
@@ -44,38 +51,58 @@ pub fn apply_gpu_driver(
     distro: DistroFamily,
     action_raw: &str,
 ) -> Result<GpuApplyResult, HelperError> {
-    validate_session_id(session_id)?;
+    let mut journal = SystemTransactionJournal::new(session_id.to_string(), 0, distro);
+    apply_gpu_driver_recorded(paths, exec, distro, action_raw, &mut journal)?;
+    let record = journal.gpu_driver.ok_or_else(|| {
+        HelperError::InvalidData("missing gpu_driver record after GPU install".to_string())
+    })?;
+    Ok(GpuApplyResult {
+        record,
+        added_repo_packages: journal.added_repo_packages,
+    })
+}
+
+/// Executes allowlisted GPU installation while updating `journal` incrementally after each step
+/// (pre-install `/etc/modprobe.d/*` backup, repo additions, driver packages, and post-install
+/// modprobe scan) so partial failures still leave complete rollback metadata.
+pub(crate) fn apply_gpu_driver_recorded(
+    paths: &HelperPaths,
+    exec: &dyn CommandExecutor,
+    distro: DistroFamily,
+    action_raw: &str,
+    journal: &mut SystemTransactionJournal,
+) -> Result<(), HelperError> {
+    let session_id = journal.session_id.clone();
+    validate_session_id(&session_id)?;
     let action = validate_gpu_driver_action(action_raw, distro)?;
 
-    let (mut modprobe_records, pre_filenames) = backup_modprobe_dir(paths, session_id)?;
-    let mut added_repo_packages = Vec::new();
-
-    let installed_packages = match action {
-        GpuDriverAction::UbuntuDrivers => install_ubuntu_drivers(exec)?,
-        GpuDriverAction::FedoraNvidiaAkmod => {
-            let (gpu_pkgs, repo_pkgs) = install_fedora_nvidia(exec)?;
-            added_repo_packages = repo_pkgs;
-            gpu_pkgs
-        }
-        GpuDriverAction::ArchNvidiaDkms => {
-            install_arch_nvidia(exec, &["nvidia-dkms", "nvidia-utils"])?
-        }
-        GpuDriverAction::ArchNvidia => install_arch_nvidia(exec, &["nvidia", "nvidia-utils"])?,
-    };
-
-    record_new_modprobe_files(paths, &pre_filenames, &mut modprobe_records)?;
-
+    let (modprobe_records, pre_filenames) = backup_modprobe_dir(paths, &session_id)?;
     let initramfs_tool = select_initramfs_tool(distro, exec);
 
-    Ok(GpuApplyResult {
-        record: GpuRollbackRecord {
-            driver_action: action.as_token().to_string(),
-            installed_packages,
-            modprobe_backups: modprobe_records,
-            initramfs_tool,
-        },
-        added_repo_packages,
-    })
+    journal.gpu_driver = Some(GpuRollbackRecord {
+        driver_action: action.as_token().to_string(),
+        installed_packages: Vec::new(),
+        modprobe_backups: modprobe_records,
+        initramfs_tool,
+    });
+
+    let install_res = match action {
+        GpuDriverAction::UbuntuDrivers => install_ubuntu_drivers(exec),
+        GpuDriverAction::FedoraNvidiaAkmod => install_fedora_nvidia(exec, journal),
+        GpuDriverAction::ArchNvidiaDkms => {
+            install_arch_nvidia(exec, &["nvidia-dkms", "nvidia-utils"])
+        }
+        GpuDriverAction::ArchNvidia => install_arch_nvidia(exec, &["nvidia", "nvidia-utils"]),
+    };
+
+    if let Some(gpu_rec) = journal.gpu_driver.as_mut() {
+        if let Ok(installed_packages) = &install_res {
+            gpu_rec.installed_packages = installed_packages.clone();
+        }
+        let _ = record_new_modprobe_files(paths, &pre_filenames, &mut gpu_rec.modprobe_backups);
+    }
+
+    install_res.map(|_| ())
 }
 
 /// Uninstalls session-installed GPU driver packages (and any session-added RPM Fusion repo
@@ -90,11 +117,15 @@ pub fn rollback_gpu_driver(
     added_repo_packages: &[String],
 ) -> Result<(), HelperError> {
     validate_session_id(session_id)?;
+    validate_gpu_driver_action(&record.driver_action, distro)?;
     for pkg in &record.installed_packages {
         validate_package_name(pkg, distro)?;
     }
     for pkg in added_repo_packages {
         validate_package_name(pkg, distro)?;
+    }
+    for file_rec in &record.modprobe_backups {
+        validate_modprobe_file_record(paths, session_id, file_rec)?;
     }
 
     if !record.installed_packages.is_empty() {
@@ -105,12 +136,7 @@ pub fn rollback_gpu_driver(
         remove_native_packages(exec, distro, added_repo_packages)?;
     }
 
-    let modprobe_root = paths.etc_root.join("modprobe.d");
     for file_rec in &record.modprobe_backups {
-        let target = Path::new(&file_rec.target_path);
-        if !target.starts_with(&modprobe_root) {
-            return Err(HelperError::PathOutOfScope(file_rec.target_path.clone()));
-        }
         restore_or_remove_file_record(paths, session_id, file_rec)?;
     }
 
@@ -126,40 +152,22 @@ fn backup_modprobe_dir(
     paths: &HelperPaths,
     session_id: &str,
 ) -> Result<(Vec<SystemFileRecord>, HashSet<String>), HelperError> {
-    let modprobe_dir = paths.etc_root.join("modprobe.d");
     let mut records = Vec::new();
     let mut pre_names = HashSet::new();
 
-    let meta = match fs::symlink_metadata(&modprobe_dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((records, pre_names)),
-        Err(e) => return Err(HelperError::Io(e)),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(HelperError::SymlinkRefused(modprobe_dir));
-    }
-    if !meta.is_dir() {
+    let Some(mut modprobe_dir) = open_modprobe_dir_if_exists(&paths.etc_root)? else {
         return Ok((records, pre_names));
-    }
+    };
 
     ensure_managed_dir(&paths.var_backups_root, Path::new(session_id), 0o700)?;
 
-    let mut file_paths = Vec::new();
-    for entry in fs::read_dir(&modprobe_dir)? {
-        let entry = entry?;
-        file_paths.push(entry.path());
-    }
-    file_paths.sort();
+    let mut names = collect_regular_modprobe_names(&mut modprobe_dir)?;
+    names.sort();
 
-    for path in file_paths {
-        let cmeta = fs::symlink_metadata(&path)?;
-        if cmeta.file_type().is_symlink() || !cmeta.file_type().is_file() {
-            continue;
-        }
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            pre_names.insert(name.to_string());
-        }
-        if let Some(rec) = backup_existing_file(paths, session_id, &path)? {
+    for name in names {
+        let rel_under_etc = Path::new("modprobe.d").join(&name);
+        pre_names.insert(name);
+        if let Some(rec) = backup_existing_file(paths, session_id, &rel_under_etc)? {
             records.push(rec);
         }
     }
@@ -172,34 +180,18 @@ fn record_new_modprobe_files(
     pre_names: &HashSet<String>,
     records: &mut Vec<SystemFileRecord>,
 ) -> Result<(), HelperError> {
-    let modprobe_dir = paths.etc_root.join("modprobe.d");
-    let meta = match fs::symlink_metadata(&modprobe_dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(HelperError::Io(e)),
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    let Some(mut modprobe_dir) = open_modprobe_dir_if_exists(&paths.etc_root)? else {
         return Ok(());
-    }
+    };
 
-    let mut file_paths = Vec::new();
-    for entry in fs::read_dir(&modprobe_dir)? {
-        let entry = entry?;
-        file_paths.push(entry.path());
-    }
-    file_paths.sort();
+    let mut names = collect_regular_modprobe_names(&mut modprobe_dir)?;
+    names.sort();
 
-    for path in file_paths {
-        let cmeta = fs::symlink_metadata(&path)?;
-        if cmeta.file_type().is_symlink() || !cmeta.file_type().is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !pre_names.contains(name) {
+    for name in names {
+        if !pre_names.contains(&name) {
+            let full_path = paths.etc_root.join("modprobe.d").join(&name);
             records.push(SystemFileRecord {
-                target_path: path.to_string_lossy().into_owned(),
+                target_path: full_path.to_string_lossy().into_owned(),
                 backup_path: None,
                 created_new: true,
                 original_mode: None,
@@ -210,8 +202,68 @@ fn record_new_modprobe_files(
     Ok(())
 }
 
+fn open_modprobe_dir_if_exists(etc_root: &Path) -> Result<Option<nix::dir::Dir>, HelperError> {
+    let modprobe_path = etc_root.join("modprobe.d");
+    match fs::symlink_metadata(&modprobe_path) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err(HelperError::SymlinkRefused(modprobe_path));
+            }
+            if !m.is_dir() {
+                return Ok(None);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(HelperError::Io(e)),
+    }
+
+    let root_dir = nix::dir::Dir::open(
+        etc_root,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        if e == Errno::ELOOP {
+            HelperError::SymlinkRefused(etc_root.to_path_buf())
+        } else {
+            HelperError::Io(std::io::Error::from_raw_os_error(e as i32))
+        }
+    })?;
+
+    open_subdir_nofollow(&root_dir, "modprobe.d", etc_root).map(Some)
+}
+
+fn collect_regular_modprobe_names(dir: &mut nix::dir::Dir) -> Result<Vec<String>, HelperError> {
+    let mut entry_cstrs = Vec::new();
+    for entry_res in dir.iter() {
+        let entry =
+            entry_res.map_err(|e| HelperError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        entry_cstrs.push(entry.file_name().to_owned());
+    }
+
+    let mut names = Vec::new();
+    for name_cstr in entry_cstrs {
+        let st = match fstatat(&*dir, name_cstr.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(s) => s,
+            Err(Errno::ENOENT) => continue,
+            Err(e) => return Err(HelperError::Io(std::io::Error::from_raw_os_error(e as i32))),
+        };
+        let ftype = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+        if ftype == SFlag::S_IFREG {
+            if let Some(name_str) = OsStr::from_bytes(name_cstr.to_bytes()).to_str() {
+                names.push(name_str.to_string());
+            }
+        }
+    }
+    Ok(names)
+}
+
 fn install_ubuntu_drivers(exec: &dyn CommandExecutor) -> Result<Vec<String>, HelperError> {
-    let pre = query_dpkg_nvidia_packages(exec);
+    let pre: HashSet<String> = query_dpkg_nvidia_packages(exec).into_iter().collect();
     let mut cmd = CommandSpec::new("ubuntu-drivers", vec!["install".to_string()]);
     cmd.env
         .push(("DEBIAN_FRONTEND".to_string(), "noninteractive".to_string()));
@@ -227,7 +279,7 @@ fn query_dpkg_nvidia_packages(exec: &dyn CommandExecutor) -> Vec<String> {
         "dpkg-query",
         vec![
             "-W".to_string(),
-            "-f=${Package}\n".to_string(),
+            "-f=${db:Status-Abbrev}\t${Package}\t${binary:Package}\n".to_string(),
             "nvidia*".to_string(),
             "libnvidia*".to_string(),
             "xserver-xorg-video-nvidia*".to_string(),
@@ -238,19 +290,24 @@ fn query_dpkg_nvidia_packages(exec: &dyn CommandExecutor) -> Vec<String> {
     if !out.success {
         return Vec::new();
     }
-    out.stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && validate_package_name(l, DistroFamily::DebianApt).is_ok())
-        .map(str::to_string)
-        .collect()
+    let parsed = parse_dpkg_query_installed(&out.stdout);
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in parsed {
+        let canonical = entry.canonical_pkg;
+        if validate_package_name(&canonical, DistroFamily::DebianApt).is_ok()
+            && seen.insert(canonical.clone())
+        {
+            result.push(canonical);
+        }
+    }
+    result
 }
 
 fn install_fedora_nvidia(
     exec: &dyn CommandExecutor,
-) -> Result<(Vec<String>, Vec<String>), HelperError> {
-    let mut added_repo_packages = Vec::new();
-
+    journal: &mut SystemTransactionJournal,
+) -> Result<Vec<String>, HelperError> {
     let free_installed = rpm_is_installed(exec, "rpmfusion-free-release");
     let nonfree_installed = rpm_is_installed(exec, "rpmfusion-nonfree-release");
 
@@ -267,20 +324,24 @@ fn install_fedora_nvidia(
         }
 
         let mut repo_urls = Vec::new();
+        let mut newly_added_repos = Vec::new();
         if !free_installed {
             repo_urls.push(format!(
                 "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-{fed_ver}.noarch.rpm"
             ));
-            added_repo_packages.push("rpmfusion-free-release".to_string());
+            newly_added_repos.push("rpmfusion-free-release".to_string());
         }
         repo_urls.push(format!(
             "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-{fed_ver}.noarch.rpm"
         ));
-        added_repo_packages.push("rpmfusion-nonfree-release".to_string());
+        newly_added_repos.push("rpmfusion-nonfree-release".to_string());
 
         let mut args = vec!["install".to_string(), "-y".to_string()];
         args.extend(repo_urls);
         exec.run_checked(&CommandSpec::new("dnf", args))?;
+
+        // Record immediately after repo installation so a later driver install failure still rolls back repos.
+        journal.added_repo_packages.extend(newly_added_repos);
     }
 
     let candidates = ["akmod-nvidia", "xorg-x11-drv-nvidia-cuda"];
@@ -297,7 +358,7 @@ fn install_fedora_nvidia(
         exec.run_checked(&CommandSpec::new("dnf", args))?;
     }
 
-    Ok((to_install, added_repo_packages))
+    Ok(to_install)
 }
 
 fn rpm_is_installed(exec: &dyn CommandExecutor, pkg: &str) -> bool {

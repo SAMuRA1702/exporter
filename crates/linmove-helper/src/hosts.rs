@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::path::Path;
 
 use linmove_core::diff::parse_etc_hosts;
 use linmove_core::model::HostEntry;
@@ -11,7 +12,7 @@ use linmove_core::privileged::{
 };
 
 use crate::system_ops::{
-    backup_or_mark_new, safe_atomic_write_file, safe_read_regular_file_optional, HelperError,
+    backup_or_mark_new, safe_atomic_write_under_root, safe_read_under_root_optional, HelperError,
     HelperPaths,
 };
 
@@ -110,8 +111,10 @@ pub fn apply_hosts(
         return Ok(None);
     }
 
-    let hosts_path = paths.etc_root.join("hosts");
-    let existing = match safe_read_regular_file_optional(&hosts_path, 4 * 1024 * 1024)? {
+    let hosts_rel = Path::new("hosts");
+    let hosts_path = paths.etc_root.join(hosts_rel);
+    let existing = match safe_read_under_root_optional(&paths.etc_root, hosts_rel, 4 * 1024 * 1024)?
+    {
         Some((bytes, _mode)) => String::from_utf8(bytes).map_err(|_| {
             HelperError::InvalidData(format!("{} is not valid UTF-8", hosts_path.display()))
         })?,
@@ -123,9 +126,9 @@ pub fn apply_hosts(
         return Ok(None);
     }
 
-    let record = backup_or_mark_new(paths, session_id, &hosts_path)?;
+    let record = backup_or_mark_new(paths, session_id, hosts_rel)?;
     let target_mode = record.original_mode.unwrap_or(0o644);
-    safe_atomic_write_file(&hosts_path, merged.as_bytes(), target_mode)?;
+    safe_atomic_write_under_root(&paths.etc_root, hosts_rel, merged.as_bytes(), target_mode)?;
 
     Ok(Some(record))
 }

@@ -326,8 +326,8 @@ fn render_apply_script_validates_renders_auditable_bash_and_passes_bash_syntax_c
     assert!(script.contains("wifi.powersave = 2"));
     assert!(script.contains("1.1.1.1,2606:4700:4700::1111"));
     assert!(script.contains("ubuntu-drivers"));
-    assert!(script.contains("\\\"driver_action\\\":\\\"ubuntu-drivers\\\""));
-    assert!(script.contains("\\\"initramfs_tool\\\":\\\"update_initramfs\\\""));
+    assert!(script.contains("GPU_DRIVER_TOKEN='ubuntu-drivers'"));
+    assert!(script.contains("GPU_INITRAMFS_TOKEN='update_initramfs'"));
     assert!(!script.to_ascii_lowercase().contains("password"));
 
     let tmp = tempfile::tempdir().unwrap();
@@ -441,4 +441,65 @@ fn system_transaction_journal_roundtrips_json() {
     let json = serde_json::to_string_pretty(&journal).unwrap();
     let decoded: SystemTransactionJournal = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, journal);
+}
+
+#[test]
+fn regression_cups_uri_rejects_userinfo_at_bad_percent_encoding_and_invalid_authority() {
+    for bad_uri in [
+        "ipp://user:pass@192.168.1.10/ipp/print",
+        "ipp://user@printer.local/ipp/print",
+        "ipp:///printers/hp",
+        "ipp://bad host/ipp/print",
+        "ipp://bad_host/ipp/print",
+        "ipp://192.168.1.10:0/ipp/print",
+        "ipp://192.168.1.10:70000/ipp/print",
+        "ipp://[::1:631/ipp/print",
+        "ipp://192.168.1.10/printers/HP%ZZ",
+        "ipp://192.168.1.10/printers/HP%2",
+        "ipp://192.168.1.10/printers/HP%0a",
+        "ipp://192.168.1.10/printers/HP%0D",
+        "ipp://192.168.1.10/printers/HP%00",
+    ] {
+        let mut p = valid_baseline_plan("s1");
+        p.cups_printers = vec![CupsPrinter {
+            name: "hp".into(),
+            uri: bad_uri.into(),
+            paper: "A4".into(),
+            is_default: false,
+        }];
+        assert!(
+            validate_system_ops_plan(&p).is_err(),
+            "CUPS URI `{bad_uri}` must be rejected"
+        );
+    }
+
+    let mut ok = valid_baseline_plan("s1");
+    ok.cups_printers = vec![CupsPrinter {
+        name: "hp_v6".into(),
+        uri: "ipps://[fe80::1]:631/printers/HP%20LaserJet".into(),
+        paper: "A4".into(),
+        is_default: false,
+    }];
+    assert!(validate_system_ops_plan(&ok).is_ok());
+}
+
+#[test]
+fn regression_render_apply_script_hardens_env_checks_symlinks_duplicate_session_and_dpkg_status() {
+    let deb_plan = valid_baseline_plan("sess-harden");
+    let deb_script = render_apply_script(&deb_plan, "sess-harden").unwrap();
+    assert!(deb_script.contains("export PATH=/usr/sbin:/usr/bin:/sbin:/bin"));
+    assert!(deb_script.contains("export LC_ALL=C LANG=C"));
+    assert!(deb_script.contains("umask 077"));
+    assert!(deb_script.contains("ensure_no_symlink_dir"));
+    assert!(deb_script.contains("[ -f \"$target\" ]"));
+    assert!(deb_script.contains("if [ -e \"$JOURNAL_PATH\" ] || [ -L \"$JOURNAL_PATH\" ] || [ -e \"$BACKUP_DIR\" ] || [ -L \"$BACKUP_DIR\" ]; then"));
+    assert!(deb_script.contains("xserver-xorg-video-nvidia*"));
+    assert!(deb_script.contains("${db:Status-Abbrev}"));
+    assert!(deb_script.contains("update_gpu_journal"));
+
+    let mut fed_plan = valid_baseline_plan("sess-fed-harden");
+    fed_plan.distro_family = DistroFamily::FedoraDnf;
+    fed_plan.install_gpu_driver = Some("fedora-nvidia-akmod".into());
+    let fed_script = render_apply_script(&fed_plan, "sess-fed-harden").unwrap();
+    assert!(fed_script.contains("[[ ! \"$FED_VER\" =~ ^[0-9]{1,3}$ ]]"));
 }

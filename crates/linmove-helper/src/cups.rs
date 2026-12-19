@@ -58,7 +58,7 @@ pub fn apply_cups_printers(
         });
     }
 
-    let existing_printers = query_existing_printers(exec);
+    let mut existing_printers = query_existing_printers(exec);
     let previous_default_printer = if printers.iter().any(|p| p.is_default) {
         query_default_printer(exec)
     } else {
@@ -83,6 +83,7 @@ pub fn apply_cups_printers(
                 ],
             );
             exec.run_checked(&add_cmd)?;
+            existing_printers.insert(printer.name.clone());
             created_printers.push(printer.name.clone());
         }
 

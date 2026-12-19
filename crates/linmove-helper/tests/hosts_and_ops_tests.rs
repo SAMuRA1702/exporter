@@ -214,7 +214,7 @@ fn system_ops_applies_configs_packages_snaps_cups_groups_and_rolls_back_cleanly(
         "nmcli",
     ]);
     // Pre-existing dpkg status: `git` is already installed, `ripgrep` is not.
-    exec.with_output("dpkg-query", "git\n", true);
+    exec.with_output("dpkg-query", "ii\tgit\tgit\n", true);
     // Pre-existing snaps: empty
     exec.with_output("snap", "", true);
     // Pre-existing CUPS printers (`lpstat -v`) and default printer (`lpstat -d`)
@@ -357,7 +357,11 @@ fn gpu_modprobe_backup_install_and_rollback_triggers_initramfs_per_distro() {
             "apt-get",
         ]);
         exec.with_output("dpkg-query", "", true); // pre
-        exec.with_output("dpkg-query", "nvidia-driver-550\n", true); // post
+        exec.with_output(
+            "dpkg-query",
+            "ii\tnvidia-driver-550\tnvidia-driver-550\n",
+            true,
+        ); // post
         exec.on_run = Some(Box::new(move |spec| {
             if spec.program == "ubuntu-drivers" {
                 fs::write(etc_clone.join("modprobe.d/custom.conf"), "modified\n").unwrap();
@@ -556,4 +560,249 @@ fn helper_cli_rejects_invalid_args_injection_stdin_and_bad_rollback_session_id()
     let big_out = child_big.wait_with_output().unwrap();
     assert!(!big_out.status.success());
     assert!(String::from_utf8_lossy(&big_out.stderr).contains("maximum allowed size"));
+}
+
+#[test]
+fn regression_partial_gpu_failure_preserves_modprobe_backups_and_repo_packages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = make_paths(tmp.path());
+    let modprobe_dir = paths.etc_root.join("modprobe.d");
+    fs::create_dir_all(&modprobe_dir).unwrap();
+    fs::write(modprobe_dir.join("custom.conf"), "options custom=1\n").unwrap();
+
+    let etc_clone = paths.etc_root.clone();
+    let mut exec = RecordingExecutor::new(&["rpm", "dnf", "dracut"]);
+    exec.with_output("rpm", "", false); // rpmfusion-free-release not installed
+    exec.with_output("rpm", "", false); // rpmfusion-nonfree-release not installed
+    exec.with_output("rpm", "41\n", true); // rpm -E %fedora
+    exec.with_output("dnf", "", true); // dnf install rpmfusion repos succeeds
+    exec.with_output("rpm", "", false); // akmod-nvidia not installed
+    exec.with_output("rpm", "", false); // xorg-x11-drv-nvidia-cuda not installed
+    exec.with_output("dnf", "", false); // dnf install akmod-nvidia FAILS!
+    exec.on_run = Some(Box::new(move |spec| {
+        if spec.program == "dnf" && spec.args.contains(&"akmod-nvidia".to_string()) {
+            fs::write(etc_clone.join("modprobe.d/custom.conf"), "broken\n").unwrap();
+        }
+    }));
+
+    let mut plan = SystemOpsPlan::empty("sess-gpu-fail".into());
+    plan.distro_family = DistroFamily::FedoraDnf;
+    plan.target_username = "bob".into();
+    plan.install_gpu_driver = Some("fedora-nvidia-akmod".into());
+
+    assert!(apply_system_ops(&paths, &exec, &plan).is_err());
+
+    let journal = read_system_journal(&paths, "sess-gpu-fail").unwrap();
+    assert_eq!(
+        journal.added_repo_packages,
+        vec!["rpmfusion-free-release", "rpmfusion-nonfree-release"]
+    );
+    let gpu = journal.gpu_driver.expect("gpu rollback record preserved");
+    assert_eq!(gpu.initramfs_tool, Some(InitramfsTool::Dracut));
+    assert_eq!(gpu.modprobe_backups.len(), 1);
+
+    let rb_exec = RecordingExecutor::new(&["dnf", "dracut"]);
+    rollback_system_ops(&paths, &rb_exec, "sess-gpu-fail").unwrap();
+    assert_eq!(
+        fs::read_to_string(modprobe_dir.join("custom.conf")).unwrap(),
+        "options custom=1\n"
+    );
+    assert!(rb_exec
+        .recorded()
+        .iter()
+        .any(|c| c.program == "dracut" && c.args == ["--force"]));
+    assert!(rb_exec.recorded().iter().any(|c| {
+        c.program == "dnf"
+            && c.args
+                == [
+                    "remove",
+                    "-y",
+                    "--",
+                    "rpmfusion-free-release",
+                    "rpmfusion-nonfree-release",
+                ]
+    }));
+}
+
+#[test]
+fn regression_dpkg_query_filters_rc_packages_and_matches_multiarch_i386() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = make_paths(tmp.path());
+    fs::create_dir_all(&paths.etc_root).unwrap();
+
+    let exec = RecordingExecutor::new(&["dpkg-query", "apt-get"]);
+    exec.with_output(
+        "dpkg-query",
+        "rc\tremoved-pkg\tremoved-pkg\n\
+         ii\twine\twine:i386\n\
+         ii\tlibfoo\tlibfoo:amd64\n\
+         ii\tgit\tgit\n",
+        true,
+    );
+
+    let mut plan = SystemOpsPlan::empty("sess-dpkg".into());
+    plan.distro_family = DistroFamily::DebianApt;
+    plan.target_username = "bob".into();
+    plan.install_packages = vec![
+        "removed-pkg".into(),
+        "wine:i386".into(),
+        "wine".into(),
+        "libfoo".into(),
+        "git".into(),
+    ];
+
+    let journal = apply_system_ops(&paths, &exec, &plan).unwrap();
+    assert_eq!(journal.installed_packages, vec!["removed-pkg", "wine"]);
+    assert!(exec.recorded().iter().any(|c| {
+        c.program == "apt-get" && c.args == ["install", "-y", "--", "removed-pkg", "wine"]
+    }));
+}
+
+#[test]
+fn regression_apply_rejects_duplicate_session_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = make_paths(tmp.path());
+    fs::create_dir_all(&paths.etc_root).unwrap();
+    fs::write(paths.etc_root.join("hosts"), "127.0.0.1\tlocalhost\n").unwrap();
+
+    let exec = RecordingExecutor::new(&[]);
+    let mut plan = SystemOpsPlan::empty("sess-dup".into());
+    plan.distro_family = DistroFamily::DebianApt;
+    plan.target_username = "bob".into();
+    plan.hosts_entries.push(HostEntry {
+        ip: "10.0.0.5".into(),
+        hostname: "nas".into(),
+    });
+
+    apply_system_ops(&paths, &exec, &plan).unwrap();
+    let err = apply_system_ops(&paths, &exec, &plan).unwrap_err();
+    assert!(err.to_string().contains("already exists"));
+    // Original backup remains untouched
+    let backup = paths.backup_session_dir("sess-dup").join("etc/hosts");
+    assert_eq!(
+        fs::read_to_string(backup).unwrap(),
+        "127.0.0.1\tlocalhost\n"
+    );
+}
+
+#[test]
+fn regression_rollback_prevalidates_scope_printers_and_parent_symlinks_before_mutating() {
+    // 1. Out-of-scope `/etc/shadow` in file_records rejects BEFORE calling `lpadmin -x`
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_paths(tmp.path());
+        fs::create_dir_all(&paths.etc_root).unwrap();
+        let exec = RecordingExecutor::new(&["lpadmin"]);
+        let mut j = SystemTransactionJournal::new(
+            "sess-shadow".into(),
+            1_700_000_000,
+            DistroFamily::DebianApt,
+        );
+        j.created_printers.push("p1".into());
+        j.file_records
+            .push(linmove_core::privileged::SystemFileRecord {
+                target_path: paths.etc_root.join("shadow").to_string_lossy().into_owned(),
+                backup_path: None,
+                created_new: true,
+                original_mode: None,
+            });
+        linmove_helper::system_ops::write_system_journal(&paths, &j).unwrap();
+        assert!(rollback_system_ops(&paths, &exec, "sess-shadow").is_err());
+        assert!(exec.recorded().is_empty());
+    }
+
+    // 2. Invalid printer name in created_printers or previous_default_printer rejects BEFORE mutating
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_paths(tmp.path());
+        fs::create_dir_all(&paths.etc_root).unwrap();
+        let exec = RecordingExecutor::new(&["apt-get", "lpadmin"]);
+        let mut j = SystemTransactionJournal::new(
+            "sess-bad-p".into(),
+            1_700_000_000,
+            DistroFamily::DebianApt,
+        );
+        j.installed_packages.push("ripgrep".into());
+        j.created_printers.push("-evil".into());
+        linmove_helper::system_ops::write_system_journal(&paths, &j).unwrap();
+        assert!(rollback_system_ops(&paths, &exec, "sess-bad-p").is_err());
+        assert!(exec.recorded().is_empty());
+    }
+
+    // 3. `/etc/hosts` inside `gpu_driver.modprobe_backups` rejects BEFORE removing GPU packages
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_paths(tmp.path());
+        fs::create_dir_all(&paths.etc_root).unwrap();
+        let exec = RecordingExecutor::new(&["apt-get"]);
+        let mut j = SystemTransactionJournal::new(
+            "sess-bad-mod".into(),
+            1_700_000_000,
+            DistroFamily::DebianApt,
+        );
+        j.gpu_driver = Some(linmove_core::privileged::GpuRollbackRecord {
+            driver_action: "ubuntu-drivers".into(),
+            installed_packages: vec!["nvidia-driver-550".into()],
+            modprobe_backups: vec![linmove_core::privileged::SystemFileRecord {
+                target_path: paths.etc_root.join("hosts").to_string_lossy().into_owned(),
+                backup_path: None,
+                created_new: true,
+                original_mode: None,
+            }],
+            initramfs_tool: Some(InitramfsTool::UpdateInitramfs),
+        });
+        linmove_helper::system_ops::write_system_journal(&paths, &j).unwrap();
+        assert!(rollback_system_ops(&paths, &exec, "sess-bad-mod").is_err());
+        assert!(exec.recorded().is_empty());
+    }
+
+    // 4. Intermediate symlinked parent dir `etc/sysctl.d` refuses write without escaping
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_paths(tmp.path());
+        fs::create_dir_all(&paths.etc_root).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, paths.etc_root.join("sysctl.d")).unwrap();
+
+        let exec = RecordingExecutor::new(&["sysctl"]);
+        let mut plan = SystemOpsPlan::empty("sess-parent-sym".into());
+        plan.distro_family = DistroFamily::DebianApt;
+        plan.target_username = "bob".into();
+        plan.set_vm_max_map_count = true;
+
+        assert!(apply_system_ops(&paths, &exec, &plan).is_err());
+        assert!(!outside.join("99-linmove-gaming.conf").exists());
+    }
+}
+
+#[test]
+fn regression_cups_deduplicates_duplicate_printer_names() {
+    let exec = RecordingExecutor::new(&["lpstat", "lpadmin"]);
+    exec.with_output("lpstat", "", true); // lpstat -v
+    exec.with_output("lpstat", "", true); // lpstat -d
+
+    let printers = vec![
+        CupsPrinter {
+            name: "office_hp".into(),
+            uri: "ipp://10.0.0.10/ipp/print".into(),
+            paper: "A4".into(),
+            is_default: false,
+        },
+        CupsPrinter {
+            name: "office_hp".into(),
+            uri: "ipp://10.0.0.10/ipp/print".into(),
+            paper: "A4".into(),
+            is_default: true,
+        },
+    ];
+
+    let res = linmove_helper::cups::apply_cups_printers(&exec, &printers).unwrap();
+    assert_eq!(res.created_printers, vec!["office_hp"]);
+    let add_calls = exec
+        .recorded()
+        .into_iter()
+        .filter(|c| c.program == "lpadmin" && c.args.first().map(String::as_str) == Some("-p"))
+        .count();
+    assert_eq!(add_calls, 1);
 }

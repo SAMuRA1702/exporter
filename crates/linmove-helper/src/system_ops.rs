@@ -1,33 +1,47 @@
 //! Privileged system-layer apply and rollback engine (`packages`, `snaps`, `/etc/hosts`,
 //! `CUPS`, `groups`, `sysctl`, `modules-load`, `NetworkManager`, and `GPU` drivers), plus
-//! symlink-safe atomic file I/O and argv-only command execution.
+//! FD-confined symlink-safe atomic file I/O and argv-only command execution.
 
 use std::collections::HashSet;
-use std::env;
-use std::fs::{self, OpenOptions};
+use std::ffi::CString;
+use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::OFlag;
+use nix::fcntl::{openat, renameat, AtFlags, OFlag};
+use nix::sys::stat::{fchmod, fstatat, mkdirat, Mode, SFlag};
+use nix::unistd::{unlinkat, UnlinkatFlags};
 use thiserror::Error;
 
 use linmove_core::model::{DistroFamily, SnapApp, SystemOpsPlan};
 use linmove_core::privileged::{
-    validate_group_name, validate_package_name, validate_session_id, validate_snap_name,
-    validate_system_ops_plan, validate_target_username, AddedGroupRecord, SystemFileRecord,
-    SystemTransactionJournal, ValidationError, SYSTEM_BACKUPS_DIR,
+    validate_gpu_driver_action, validate_group_name, validate_package_name, validate_printer_name,
+    validate_session_id, validate_snap_name, validate_system_ops_plan, validate_target_username,
+    AddedGroupRecord, SystemFileRecord, SystemTransactionJournal, ValidationError,
+    SYSTEM_BACKUPS_DIR,
 };
 
 use crate::cups::{apply_cups_printers, rollback_cups_printers};
-use crate::gpu::{apply_gpu_driver, rollback_gpu_driver};
+use crate::gpu::{apply_gpu_driver_recorded, rollback_gpu_driver};
 use crate::hosts::apply_hosts;
 
 const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
+const SAFE_ROOT_DIRS: &[&str] = &["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+const SAFE_ROOT_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+const ALLOWLISTED_ETC_FILES: &[&str] = &[
+    "hosts",
+    "sysctl.d/99-linmove-gaming.conf",
+    "modules-load.d/99-linmove-ntsync.conf",
+    "NetworkManager/conf.d/99-linmove-wifi-powersave.conf",
+    "NetworkManager/conf.d/99-linmove-dns.conf",
+];
 static HELPER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Configurable filesystem roots enabling full `tempdir` testing without root privileges.
@@ -109,50 +123,52 @@ pub trait CommandExecutor {
     }
 }
 
-/// Real OS process executor using `std::process::Command::new` directly (zero shell invocation).
+/// Real OS process executor using `std::process::Command::new` with `env_clear()` and a fixed
+/// allowlisted root environment (`PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `LC_ALL=C`, `LANG=C`,
+/// `DEBIAN_FRONTEND=noninteractive`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealCommandExecutor;
 
 impl RealCommandExecutor {
-    fn resolve_program(program: &str) -> PathBuf {
+    fn resolve_program(program: &str) -> Option<PathBuf> {
         let candidate = Path::new(program);
         if candidate.is_absolute() {
-            return candidate.to_path_buf();
+            return is_executable_file(candidate).then(|| candidate.to_path_buf());
         }
-        let search_dirs: Vec<PathBuf> = [
-            "/usr/local/sbin",
-            "/usr/local/bin",
-            "/usr/sbin",
-            "/usr/bin",
-            "/sbin",
-            "/bin",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .chain(
-            env::var_os("PATH")
-                .map(|p| env::split_paths(&p).collect::<Vec<_>>())
-                .unwrap_or_default(),
-        )
-        .collect();
-
-        for dir in search_dirs {
-            let full = dir.join(program);
-            if let Ok(meta) = fs::metadata(&full) {
-                if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
-                    return full;
-                }
+        if program.contains('/') {
+            return None;
+        }
+        for dir in SAFE_ROOT_DIRS {
+            let full = Path::new(dir).join(program);
+            if is_executable_file(&full) {
+                return Some(full);
             }
         }
-        PathBuf::from(program)
+        None
     }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
 }
 
 impl CommandExecutor for RealCommandExecutor {
     fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, HelperError> {
-        let resolved = Self::resolve_program(&spec.program);
+        let resolved =
+            Self::resolve_program(&spec.program).ok_or_else(|| HelperError::CommandExec {
+                command: spec.program.clone(),
+                source: io::Error::new(
+                    ErrorKind::NotFound,
+                    format!("executable `{}` not found in fixed root PATH", spec.program),
+                ),
+            })?;
         let mut cmd = Command::new(&resolved);
-        cmd.args(&spec.args).env("LC_ALL", "C").env("LANG", "C");
+        cmd.args(&spec.args);
+        cmd.env_clear();
+        cmd.env("PATH", SAFE_ROOT_PATH)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .env("DEBIAN_FRONTEND", "noninteractive");
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -169,8 +185,7 @@ impl CommandExecutor for RealCommandExecutor {
     }
 
     fn command_exists(&self, program: &str) -> bool {
-        let resolved = Self::resolve_program(program);
-        fs::metadata(&resolved).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        Self::resolve_program(program).is_some()
     }
 }
 
@@ -185,10 +200,12 @@ pub enum HelperError {
     Json(#[from] serde_json::Error),
     #[error("refusing to follow symlink at `{0}`")]
     SymlinkRefused(PathBuf),
-    #[error("path `{0}` escapes managed root or contains traversal")]
+    #[error("path `{0}` escapes managed root or is not in allowlist")]
     PathOutOfScope(String),
     #[error("invalid data: {0}")]
     InvalidData(String),
+    #[error("session `{0}` already exists; refusing to overwrite existing backups or journal")]
+    SessionAlreadyExists(String),
     #[error("unsupported operation: {0}")]
     UnsupportedOperation(String),
     #[error("failed to execute `{command}`: {source}")]
@@ -207,14 +224,23 @@ pub enum HelperError {
     JournalSessionMismatch { expected: String, actual: String },
 }
 
-/// Validates and applies `plan` across the system layer, persisting the rollback journal at
-/// `<var_lib_root>/transactions/<session_id>.json` (even on partial mid-apply failure).
+/// Parsed entry from `dpkg-query -W -f=${db:Status-Abbrev}\t${Package}\t${binary:Package}\n`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DpkgInstalledEntry {
+    pub(crate) match_tokens: Vec<String>,
+    pub(crate) canonical_pkg: String,
+}
+
+/// Validates and applies `plan` across the system layer, refusing duplicate `session_id` runs
+/// and persisting the rollback journal at `<var_lib_root>/transactions/<session_id>.json`
+/// (including on partial mid-apply failure).
 pub fn apply_system_ops(
     paths: &HelperPaths,
     exec: &dyn CommandExecutor,
     plan: &SystemOpsPlan,
 ) -> Result<SystemTransactionJournal, HelperError> {
     validate_system_ops_plan(plan)?;
+    ensure_session_does_not_exist(paths, &plan.session_id)?;
 
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -234,6 +260,20 @@ pub fn apply_system_ops(
 
     res?;
     Ok(journal)
+}
+
+fn ensure_session_does_not_exist(paths: &HelperPaths, session_id: &str) -> Result<(), HelperError> {
+    for candidate in [
+        paths.journal_path(session_id),
+        paths.backup_session_dir(session_id),
+    ] {
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => return Err(HelperError::SessionAlreadyExists(session_id.to_string())),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(HelperError::Io(e)),
+        }
+    }
+    Ok(())
 }
 
 fn apply_steps_inner(
@@ -337,18 +377,15 @@ fn apply_steps_inner(
     }
 
     if let Some(action) = &plan.install_gpu_driver {
-        let gpu_res = apply_gpu_driver(paths, exec, &plan.session_id, plan.distro_family, action)?;
-        journal
-            .added_repo_packages
-            .extend(gpu_res.added_repo_packages);
-        journal.gpu_driver = Some(gpu_res.record);
+        apply_gpu_driver_recorded(paths, exec, plan.distro_family, action, journal)?;
     }
 
     Ok(())
 }
 
-/// Loads `/var/lib/linmove/transactions/<session_id>.json`, validates all recorded tokens/paths,
-/// and reverts all system changes made by that session (including GPU driver & `initramfs` rebuild).
+/// Loads `/var/lib/linmove/transactions/<session_id>.json`, validates ALL recorded tokens,
+/// printers, and allowlisted paths BEFORE any mutation, and reverts all system changes made by
+/// that session (including GPU driver & `initramfs` rebuild).
 pub fn rollback_system_ops(
     paths: &HelperPaths,
     exec: &dyn CommandExecutor,
@@ -483,19 +520,25 @@ fn validate_journal_for_rollback(
         validate_target_username(&g.username)?;
         validate_group_name(&g.group)?;
     }
-    for rec in journal
-        .file_records
-        .iter()
-        .chain(journal.added_repos_and_keyrings.iter())
-    {
-        validate_file_record_paths(paths, session_id, rec)?;
+    for printer in &journal.created_printers {
+        validate_printer_name(printer)?;
+    }
+    if let Some(prev) = &journal.previous_default_printer {
+        validate_printer_name(prev)?;
+    }
+    for rec in &journal.file_records {
+        validate_managed_etc_file_record(paths, session_id, rec)?;
+    }
+    for rec in &journal.added_repos_and_keyrings {
+        validate_repo_file_record(paths, session_id, rec)?;
     }
     if let Some(gpu) = &journal.gpu_driver {
+        validate_gpu_driver_action(&gpu.driver_action, journal.distro_family)?;
         for pkg in &gpu.installed_packages {
             validate_package_name(pkg, journal.distro_family)?;
         }
         for rec in &gpu.modprobe_backups {
-            validate_file_record_paths(paths, session_id, rec)?;
+            validate_modprobe_file_record(paths, session_id, rec)?;
         }
     }
     Ok(())
@@ -508,10 +551,10 @@ pub fn write_system_journal(
 ) -> Result<PathBuf, HelperError> {
     validate_session_id(&journal.session_id)?;
     let tx_dir = ensure_managed_dir(&paths.var_lib_root, Path::new("transactions"), 0o755)?;
-    let journal_path = tx_dir.join(format!("{}.json", journal.session_id));
+    let rel = Path::new("transactions").join(format!("{}.json", journal.session_id));
     let json = serde_json::to_vec_pretty(journal)?;
-    safe_atomic_write_file(&journal_path, &json, 0o644)?;
-    Ok(journal_path)
+    safe_atomic_write_under_root(&paths.var_lib_root, &rel, &json, 0o644)?;
+    Ok(tx_dir.join(format!("{}.json", journal.session_id)))
 }
 
 /// Safely reads `<var_lib_root>/transactions/<session_id>.json` without following symlinks.
@@ -520,8 +563,8 @@ pub fn read_system_journal(
     session_id: &str,
 ) -> Result<SystemTransactionJournal, HelperError> {
     validate_session_id(session_id)?;
-    let journal_path = paths.journal_path(session_id);
-    let (bytes, _) = safe_read_regular_file(&journal_path, MAX_JOURNAL_BYTES)?;
+    let rel = Path::new("transactions").join(format!("{session_id}.json"));
+    let (bytes, _) = safe_read_under_root(&paths.var_lib_root, &rel, MAX_JOURNAL_BYTES)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -659,12 +702,77 @@ pub(crate) fn remove_native_packages(
 }
 
 fn query_installed_apt(exec: &dyn CommandExecutor) -> HashSet<String> {
-    exec.run(&CommandSpec::new(
+    let Ok(out) = exec.run(&CommandSpec::new(
         "dpkg-query",
-        vec!["-W".to_string(), "-f=${Package}\n".to_string()],
-    ))
-    .map(|o| parse_nonempty_lines(&o))
-    .unwrap_or_default()
+        vec![
+            "-W".to_string(),
+            "-f=${db:Status-Abbrev}\t${Package}\t${binary:Package}\n".to_string(),
+        ],
+    )) else {
+        return HashSet::new();
+    };
+    if !out.success {
+        return HashSet::new();
+    }
+    let mut set = HashSet::new();
+    for entry in parse_dpkg_query_installed(&out.stdout) {
+        for tok in entry.match_tokens {
+            set.insert(tok);
+        }
+    }
+    set
+}
+
+pub(crate) fn parse_dpkg_query_installed(stdout: &str) -> Vec<DpkgInstalledEntry> {
+    let mut entries = Vec::new();
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let status = cols[0];
+        let status_ok = matches!(
+            status,
+            "ii" | "hi" | "install ok installed" | "hold ok installed"
+        );
+        if !status_ok {
+            continue;
+        }
+        let bare_pkg = cols[1];
+        if bare_pkg.is_empty() {
+            continue;
+        }
+        let bin_pkg = cols
+            .get(2)
+            .copied()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(bare_pkg);
+
+        let is_native_arch = match bin_pkg.split_once(':') {
+            None => true,
+            Some((_, arch)) => matches!(arch, "amd64" | "arm64" | "all" | "native"),
+        };
+
+        let mut match_tokens = vec![bin_pkg.to_string()];
+        let canonical_pkg = if is_native_arch {
+            if bare_pkg != bin_pkg {
+                match_tokens.push(bare_pkg.to_string());
+            }
+            bare_pkg.to_string()
+        } else {
+            bin_pkg.to_string()
+        };
+
+        entries.push(DpkgInstalledEntry {
+            match_tokens,
+            canonical_pkg,
+        });
+    }
+    entries
 }
 
 fn query_installed_rpm(exec: &dyn CommandExecutor) -> HashSet<String> {
@@ -786,13 +894,12 @@ fn write_managed_etc_file(
             ensure_managed_dir(&paths.etc_root, parent_rel, 0o755)?;
         }
     }
-    let target_path = paths.etc_root.join(rel_under_etc);
-    let record = backup_or_mark_new(paths, session_id, &target_path)?;
-    safe_atomic_write_file(&target_path, content, mode)?;
+    let record = backup_or_mark_new(paths, session_id, rel_under_etc)?;
+    safe_atomic_write_under_root(&paths.etc_root, rel_under_etc, content, mode)?;
     Ok(record)
 }
 
-/// Ensures `root/rel_subpath` exists without traversing or creating symlinks inside `root`.
+/// Ensures `root/rel_subpath` exists without traversing or creating symlinks at any component.
 pub(crate) fn ensure_managed_dir(
     root: &Path,
     rel_subpath: &Path,
@@ -817,64 +924,129 @@ pub(crate) fn ensure_managed_dir(
         Err(e) => return Err(HelperError::Io(e)),
     }
 
-    let mut cur = root.to_path_buf();
-    for comp in rel_subpath.components() {
+    let _ = traverse_dir_fd(root, rel_subpath, true, mode)?;
+    Ok(root.join(rel_subpath))
+}
+
+fn open_root_dir(root: &Path) -> Result<Dir, HelperError> {
+    Dir::open(
+        root,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| map_nix_dir_err(e, root))
+}
+
+pub(crate) fn open_subdir_nofollow(
+    parent: &Dir,
+    name: &str,
+    full_path_for_err: &Path,
+) -> Result<Dir, HelperError> {
+    let cstr = to_cstr(name)?;
+    Dir::openat(
+        parent,
+        cstr.as_c_str(),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| map_nix_dir_err(e, &full_path_for_err.join(name)))
+}
+
+fn traverse_dir_fd(
+    root: &Path,
+    rel_dir: &Path,
+    create_missing: bool,
+    mode: u32,
+) -> Result<Dir, HelperError> {
+    let mut cur_dir = open_root_dir(root)?;
+    let mut cur_path = root.to_path_buf();
+    let dir_mode = Mode::from_bits_truncate(mode & 0o777);
+
+    for comp in rel_dir.components() {
         match comp {
             Component::CurDir => continue,
             Component::Normal(part) => {
-                cur.push(part);
-                match fs::symlink_metadata(&cur) {
-                    Ok(m) => {
-                        if m.file_type().is_symlink() {
-                            return Err(HelperError::SymlinkRefused(cur));
+                cur_path.push(part);
+                let name_cstr = CString::new(part.as_bytes()).map_err(|_| {
+                    HelperError::PathOutOfScope(rel_dir.to_string_lossy().into_owned())
+                })?;
+                let flags =
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+                cur_dir = match Dir::openat(&cur_dir, name_cstr.as_c_str(), flags, Mode::empty()) {
+                    Ok(d) => d,
+                    Err(Errno::ENOENT) if create_missing => {
+                        match mkdirat(&cur_dir, name_cstr.as_c_str(), dir_mode) {
+                            Ok(()) => {}
+                            Err(Errno::EEXIST) => {}
+                            Err(e) => return Err(map_nix_dir_err(e, &cur_path)),
                         }
-                        if !m.is_dir() {
-                            return Err(HelperError::InvalidData(format!(
-                                "`{}` exists and is not a directory",
-                                cur.display()
-                            )));
-                        }
+                        let opened =
+                            Dir::openat(&cur_dir, name_cstr.as_c_str(), flags, Mode::empty())
+                                .map_err(|e| map_nix_dir_err(e, &cur_path))?;
+                        let _ = fchmod(&opened, dir_mode);
+                        opened
                     }
-                    Err(e) if e.kind() == ErrorKind::NotFound => {
-                        fs::create_dir(&cur)?;
-                        fs::set_permissions(&cur, fs::Permissions::from_mode(mode))?;
-                    }
-                    Err(e) => return Err(HelperError::Io(e)),
-                }
+                    Err(e) => return Err(map_nix_dir_err(e, &cur_path)),
+                };
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(HelperError::PathOutOfScope(
-                    rel_subpath.to_string_lossy().into_owned(),
+                    rel_dir.to_string_lossy().into_owned(),
                 ));
             }
         }
     }
 
-    Ok(cur)
+    Ok(cur_dir)
 }
 
-/// Safely reads an existing regular file with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
-pub(crate) fn safe_read_regular_file(
-    path: &Path,
+fn split_rel_parent_and_leaf(rel_path: &Path) -> Result<(&Path, &str), HelperError> {
+    let Some(leaf_os) = rel_path.file_name() else {
+        return Err(HelperError::PathOutOfScope(
+            rel_path.to_string_lossy().into_owned(),
+        ));
+    };
+    let Some(leaf_str) = leaf_os.to_str() else {
+        return Err(HelperError::PathOutOfScope(
+            rel_path.to_string_lossy().into_owned(),
+        ));
+    };
+    for comp in rel_path.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(HelperError::PathOutOfScope(
+                rel_path.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    let parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
+    Ok((parent, leaf_str))
+}
+
+/// Safely reads a regular file under `root/rel_path` traversing every component with `O_NOFOLLOW`.
+pub(crate) fn safe_read_under_root(
+    root: &Path,
+    rel_path: &Path,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, u32), HelperError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlag::O_NOFOLLOW.bits() | OFlag::O_NONBLOCK.bits() | OFlag::O_CLOEXEC.bits())
-        .open(path)
-        .map_err(|err| {
-            if err.raw_os_error() == Some(Errno::ELOOP as i32) {
-                HelperError::SymlinkRefused(path.to_path_buf())
-            } else {
-                HelperError::Io(err)
-            }
-        })?;
+    let (parent_rel, leaf) = split_rel_parent_and_leaf(rel_path)?;
+    let full_path = root.join(rel_path);
+    let parent_dir = traverse_dir_fd(root, parent_rel, false, 0o755)?;
+    let leaf_cstr = to_cstr(leaf)?;
 
+    let fd = openat(
+        &parent_dir,
+        leaf_cstr.as_c_str(),
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| map_nix_dir_err(e, &full_path))?;
+
+    let file = File::from(fd);
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(HelperError::InvalidData(format!(
             "`{}` is not a regular file",
-            path.display()
+            full_path.display()
         )));
     }
     let mode = meta.permissions().mode() & 0o777;
@@ -884,106 +1056,162 @@ pub(crate) fn safe_read_regular_file(
     if buf.len() > max_bytes {
         return Err(HelperError::InvalidData(format!(
             "`{}` exceeds max allowed size ({max_bytes} bytes)",
-            path.display()
+            full_path.display()
         )));
     }
     Ok((buf, mode))
 }
 
-/// Variant of [`safe_read_regular_file`] returning `Ok(None)` when `path` does not exist.
-pub(crate) fn safe_read_regular_file_optional(
-    path: &Path,
+/// Variant of [`safe_read_under_root`] returning `Ok(None)` when any component is absent.
+pub(crate) fn safe_read_under_root_optional(
+    root: &Path,
+    rel_path: &Path,
     max_bytes: usize,
 ) -> Result<Option<(Vec<u8>, u32)>, HelperError> {
-    match safe_read_regular_file(path, max_bytes) {
+    match safe_read_under_root(root, rel_path, max_bytes) {
         Ok(res) => Ok(Some(res)),
         Err(HelperError::Io(err)) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-/// Atomically writes `bytes` to `target_path` with `mode`, refusing symlinks and non-regular files.
-pub(crate) fn safe_atomic_write_file(
-    target_path: &Path,
+/// Atomically writes `bytes` to `root/rel_path` with `mode` via FD traversal (`openat` +
+/// `O_DIRECTORY | O_NOFOLLOW` on every parent component, `O_CREAT | O_EXCL` temp file, `fchmod`,
+/// `sync_all`, and `renameat`), refusing symlinks at every level.
+pub(crate) fn safe_atomic_write_under_root(
+    root: &Path,
+    rel_path: &Path,
     bytes: &[u8],
     mode: u32,
 ) -> Result<(), HelperError> {
-    match fs::symlink_metadata(target_path) {
-        Ok(m) => {
-            if m.file_type().is_symlink() {
-                return Err(HelperError::SymlinkRefused(target_path.to_path_buf()));
+    let (parent_rel, leaf) = split_rel_parent_and_leaf(rel_path)?;
+    let full_path = root.join(rel_path);
+    let parent_dir = traverse_dir_fd(root, parent_rel, false, 0o755)?;
+    let leaf_cstr = to_cstr(leaf)?;
+
+    match fstatat(
+        &parent_dir,
+        leaf_cstr.as_c_str(),
+        AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) {
+        Ok(st) => {
+            let ftype = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+            if ftype == SFlag::S_IFLNK {
+                return Err(HelperError::SymlinkRefused(full_path));
             }
-            if !m.file_type().is_file() {
+            if ftype != SFlag::S_IFREG {
                 return Err(HelperError::InvalidData(format!(
                     "`{}` exists and is not a regular file",
-                    target_path.display()
+                    full_path.display()
                 )));
             }
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(HelperError::Io(e)),
+        Err(Errno::ENOENT) => {}
+        Err(e) => return Err(map_nix_dir_err(e, &full_path)),
     }
 
-    let parent = target_path.parent().ok_or_else(|| {
-        HelperError::InvalidData(format!("`{}` has no parent dir", target_path.display()))
-    })?;
-    let base = target_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_string());
     let seq = HELPER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{base}.linmove-tmp-{}-{seq}", std::process::id()));
+    let tmp_name = format!(".{leaf}.linmove-tmp-{}-{seq}", std::process::id());
+    let tmp_cstr = to_cstr(&tmp_name)?;
+    let clean_mode = Mode::from_bits_truncate(mode & 0o777);
 
-    let clean_mode = mode & 0o777;
-    let mut tmp = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(clean_mode)
-        .open(&tmp_path)?;
+    let tmp_fd = openat(
+        &parent_dir,
+        tmp_cstr.as_c_str(),
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        clean_mode,
+    )
+    .map_err(|e| map_nix_dir_err(e, &full_path))?;
 
+    let mut tmp_file = File::from(tmp_fd);
     let write_res = (|| -> Result<(), io::Error> {
-        tmp.write_all(bytes)?;
-        tmp.set_permissions(fs::Permissions::from_mode(clean_mode))?;
-        tmp.sync_all()?;
+        tmp_file.write_all(bytes)?;
+        fchmod(&tmp_file, clean_mode).map_err(|e| io::Error::from_raw_os_error(e as i32))?;
+        tmp_file.sync_all()?;
         Ok(())
     })();
-    drop(tmp);
+    drop(tmp_file);
 
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = unlinkat(&parent_dir, tmp_cstr.as_c_str(), UnlinkatFlags::NoRemoveDir);
         return Err(HelperError::Io(err));
     }
 
-    if let Err(err) = fs::rename(&tmp_path, target_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(HelperError::Io(err));
+    if let Err(err) = renameat(
+        &parent_dir,
+        tmp_cstr.as_c_str(),
+        &parent_dir,
+        leaf_cstr.as_c_str(),
+    ) {
+        let _ = unlinkat(&parent_dir, tmp_cstr.as_c_str(), UnlinkatFlags::NoRemoveDir);
+        return Err(map_nix_dir_err(err, &full_path));
     }
 
     Ok(())
 }
 
-/// Backs up `target_path` (under `paths.etc_root`) into `<var_backups_root>/<session_id>/etc/...`.
+/// Removes a regular file at `root/rel_path` via FD traversal (`unlinkat`), refusing symlinks.
+pub(crate) fn safe_remove_under_root(root: &Path, rel_path: &Path) -> Result<(), HelperError> {
+    let (parent_rel, leaf) = split_rel_parent_and_leaf(rel_path)?;
+    let full_path = root.join(rel_path);
+    let parent_dir = match traverse_dir_fd(root, parent_rel, false, 0o755) {
+        Ok(d) => d,
+        Err(HelperError::Io(e)) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let leaf_cstr = to_cstr(leaf)?;
+
+    match fstatat(
+        &parent_dir,
+        leaf_cstr.as_c_str(),
+        AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) {
+        Ok(st) => {
+            let ftype = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+            if ftype == SFlag::S_IFLNK {
+                return Err(HelperError::SymlinkRefused(full_path));
+            }
+            if ftype != SFlag::S_IFREG {
+                return Err(HelperError::InvalidData(format!(
+                    "`{}` exists and is not a regular file",
+                    full_path.display()
+                )));
+            }
+            unlinkat(
+                &parent_dir,
+                leaf_cstr.as_c_str(),
+                UnlinkatFlags::NoRemoveDir,
+            )
+            .map_err(|e| map_nix_dir_err(e, &full_path))?;
+        }
+        Err(Errno::ENOENT) => {}
+        Err(e) => return Err(map_nix_dir_err(e, &full_path)),
+    }
+
+    Ok(())
+}
+
+/// Backs up `paths.etc_root.join(rel_under_etc)` into `<var_backups_root>/<session_id>/etc/...`.
 pub(crate) fn backup_existing_file(
     paths: &HelperPaths,
     session_id: &str,
-    target_path: &Path,
+    rel_under_etc: &Path,
 ) -> Result<Option<SystemFileRecord>, HelperError> {
     let Some((bytes, original_mode)) =
-        safe_read_regular_file_optional(target_path, 16 * 1024 * 1024)?
+        safe_read_under_root_optional(&paths.etc_root, rel_under_etc, 16 * 1024 * 1024)?
     else {
         return Ok(None);
     };
 
-    let rel_under_etc = target_path
-        .strip_prefix(&paths.etc_root)
-        .map_err(|_| HelperError::PathOutOfScope(target_path.to_string_lossy().into_owned()))?;
     let rel_backup = Path::new(session_id).join("etc").join(rel_under_etc);
     if let Some(parent_rel) = rel_backup.parent() {
         ensure_managed_dir(&paths.var_backups_root, parent_rel, 0o700)?;
     }
 
+    safe_atomic_write_under_root(&paths.var_backups_root, &rel_backup, &bytes, 0o600)?;
+
+    let target_path = paths.etc_root.join(rel_under_etc);
     let backup_path = paths.var_backups_root.join(&rel_backup);
-    safe_atomic_write_file(&backup_path, &bytes, 0o600)?;
 
     Ok(Some(SystemFileRecord {
         target_path: target_path.to_string_lossy().into_owned(),
@@ -993,17 +1221,21 @@ pub(crate) fn backup_existing_file(
     }))
 }
 
-/// Backs up `target_path` if it exists, or returns a `created_new: true` [`SystemFileRecord`].
+/// Backs up `rel_under_etc` if it exists, or returns a `created_new: true` [`SystemFileRecord`].
 pub(crate) fn backup_or_mark_new(
     paths: &HelperPaths,
     session_id: &str,
-    target_path: &Path,
+    rel_under_etc: &Path,
 ) -> Result<SystemFileRecord, HelperError> {
-    if let Some(rec) = backup_existing_file(paths, session_id, target_path)? {
+    if let Some(rec) = backup_existing_file(paths, session_id, rel_under_etc)? {
         Ok(rec)
     } else {
         Ok(SystemFileRecord {
-            target_path: target_path.to_string_lossy().into_owned(),
+            target_path: paths
+                .etc_root
+                .join(rel_under_etc)
+                .to_string_lossy()
+                .into_owned(),
             backup_path: None,
             created_new: true,
             original_mode: None,
@@ -1017,58 +1249,151 @@ pub(crate) fn restore_or_remove_file_record(
     session_id: &str,
     record: &SystemFileRecord,
 ) -> Result<(), HelperError> {
-    validate_file_record_paths(paths, session_id, record)?;
-    let target = Path::new(&record.target_path);
+    let rel_etc = extract_clean_relative(&paths.etc_root, Path::new(&record.target_path))?;
 
     if record.created_new {
-        match fs::symlink_metadata(target) {
-            Ok(m) => {
-                if m.file_type().is_symlink() {
-                    return Err(HelperError::SymlinkRefused(target.to_path_buf()));
-                }
-                if m.file_type().is_file() {
-                    fs::remove_file(target)?;
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(HelperError::Io(e)),
-        }
-        return Ok(());
+        return safe_remove_under_root(&paths.etc_root, &rel_etc);
     }
 
     if let Some(backup_str) = &record.backup_path {
-        let backup = Path::new(backup_str);
-        let (bytes, _) = safe_read_regular_file(backup, 16 * 1024 * 1024)?;
+        let session_backup_root = paths.backup_session_dir(session_id);
+        let rel_inside_session =
+            extract_clean_relative(&session_backup_root, Path::new(backup_str))?;
+        let rel_backup = Path::new(session_id).join(&rel_inside_session);
+        let (bytes, _) =
+            safe_read_under_root(&paths.var_backups_root, &rel_backup, 16 * 1024 * 1024)?;
         let mode = record.original_mode.unwrap_or(0o644);
-        safe_atomic_write_file(target, &bytes, mode)?;
+        if let Some(parent_rel) = rel_etc.parent() {
+            if !parent_rel.as_os_str().is_empty() {
+                ensure_managed_dir(&paths.etc_root, parent_rel, 0o755)?;
+            }
+        }
+        safe_atomic_write_under_root(&paths.etc_root, &rel_etc, &bytes, mode)?;
     }
 
     Ok(())
 }
 
-fn validate_file_record_paths(
+fn validate_managed_etc_file_record(
     paths: &HelperPaths,
     session_id: &str,
     record: &SystemFileRecord,
 ) -> Result<(), HelperError> {
-    validate_scoped_path(&paths.etc_root, Path::new(&record.target_path))?;
-    if let Some(backup_str) = &record.backup_path {
+    let rel = extract_clean_relative(&paths.etc_root, Path::new(&record.target_path))?;
+    let rel_str = rel.to_string_lossy();
+    let allowed = ALLOWLISTED_ETC_FILES.contains(&rel_str.as_ref())
+        || is_direct_child_under(&rel, "modprobe.d");
+    if !allowed {
+        return Err(HelperError::PathOutOfScope(record.target_path.clone()));
+    }
+    validate_backup_path_scope(paths, session_id, record)
+}
+
+fn validate_repo_file_record(
+    paths: &HelperPaths,
+    session_id: &str,
+    record: &SystemFileRecord,
+) -> Result<(), HelperError> {
+    let rel = extract_clean_relative(&paths.etc_root, Path::new(&record.target_path))?;
+    let allowed = is_direct_child_under(&rel, "apt/sources.list.d")
+        || is_direct_child_under(&rel, "apt/keyrings")
+        || is_direct_child_under(&rel, "yum.repos.d");
+    if !allowed {
+        return Err(HelperError::PathOutOfScope(record.target_path.clone()));
+    }
+    validate_backup_path_scope(paths, session_id, record)
+}
+
+pub(crate) fn validate_modprobe_file_record(
+    paths: &HelperPaths,
+    session_id: &str,
+    record: &SystemFileRecord,
+) -> Result<(), HelperError> {
+    let rel = extract_clean_relative(&paths.etc_root, Path::new(&record.target_path))?;
+    if !is_direct_child_under(&rel, "modprobe.d") {
+        return Err(HelperError::PathOutOfScope(record.target_path.clone()));
+    }
+    validate_backup_path_scope(paths, session_id, record)?;
+    if let Some(bp) = &record.backup_path {
         let session_backup_root = paths.backup_session_dir(session_id);
-        validate_scoped_path(&session_backup_root, Path::new(backup_str))?;
+        let rel_bp = extract_clean_relative(&session_backup_root, Path::new(bp))?;
+        if !is_direct_child_under(&rel_bp, "etc/modprobe.d") {
+            return Err(HelperError::PathOutOfScope(bp.clone()));
+        }
     }
     Ok(())
 }
 
-fn validate_scoped_path(root: &Path, candidate: &Path) -> Result<(), HelperError> {
-    if candidate.as_os_str().to_string_lossy().contains('\0')
+fn validate_backup_path_scope(
+    paths: &HelperPaths,
+    session_id: &str,
+    record: &SystemFileRecord,
+) -> Result<(), HelperError> {
+    if let Some(backup_str) = &record.backup_path {
+        let session_backup_root = paths.backup_session_dir(session_id);
+        let _ = extract_clean_relative(&session_backup_root, Path::new(backup_str))?;
+    }
+    Ok(())
+}
+
+fn is_direct_child_under(rel: &Path, dir_prefix: &str) -> bool {
+    let prefix = Path::new(dir_prefix);
+    let Ok(rest) = rel.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut comps = rest.components();
+    let Some(Component::Normal(name)) = comps.next() else {
+        return false;
+    };
+    if comps.next().is_some() {
+        return false;
+    }
+    let Some(name_str) = name.to_str() else {
+        return false;
+    };
+    !name_str.is_empty()
+        && name_str != "."
+        && name_str != ".."
+        && !name_str.contains('\0')
+        && !name_str.contains('/')
+}
+
+fn extract_clean_relative(root: &Path, candidate: &Path) -> Result<PathBuf, HelperError> {
+    if candidate.as_os_str().as_bytes().contains(&0)
         || candidate
             .components()
             .any(|c| matches!(c, Component::ParentDir))
-        || !candidate.starts_with(root)
     {
         return Err(HelperError::PathOutOfScope(
             candidate.to_string_lossy().into_owned(),
         ));
     }
-    Ok(())
+    let rel = candidate
+        .strip_prefix(root)
+        .map_err(|_| HelperError::PathOutOfScope(candidate.to_string_lossy().into_owned()))?;
+    if rel.as_os_str().is_empty() {
+        return Err(HelperError::PathOutOfScope(
+            candidate.to_string_lossy().into_owned(),
+        ));
+    }
+    for comp in rel.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(HelperError::PathOutOfScope(
+                candidate.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    Ok(rel.to_path_buf())
+}
+
+fn to_cstr(name: &str) -> Result<CString, HelperError> {
+    CString::new(name).map_err(|_| HelperError::PathOutOfScope(name.to_string()))
+}
+
+fn map_nix_dir_err(err: Errno, path: &Path) -> HelperError {
+    if err == Errno::ELOOP {
+        HelperError::SymlinkRefused(path.to_path_buf())
+    } else {
+        HelperError::Io(io::Error::from_raw_os_error(err as i32))
+    }
 }

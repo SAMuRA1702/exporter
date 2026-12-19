@@ -403,7 +403,7 @@ pub fn validate_printer_name(name: &str) -> Result<(), ValidationError> {
 }
 
 fn validate_cups_uri(uri: &str) -> Result<(), ValidationError> {
-    if uri.is_empty() || uri.len() > 512 {
+    if uri.is_empty() || uri.len() > 512 || uri.contains('@') {
         return Err(ValidationError::InvalidPrinterUri(uri.to_string()));
     }
     let rest = ["socket://", "ipp://", "ipps://", "lpd://"]
@@ -411,22 +411,111 @@ fn validate_cups_uri(uri: &str) -> Result<(), ValidationError> {
         .find_map(|prefix| uri.strip_prefix(prefix))
         .ok_or_else(|| ValidationError::InvalidPrinterUri(uri.to_string()))?;
 
-    if rest.is_empty() || rest.starts_with('/') || rest.contains("..") {
+    let (authority, path_part) = match rest.split_once('/') {
+        Some((auth, path)) => (auth, Some(path)),
+        None => (rest, None),
+    };
+
+    if !is_valid_cups_authority(authority) {
         return Err(ValidationError::InvalidPrinterUri(uri.to_string()));
     }
 
-    let chars_ok = uri.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b':' | b'/' | b'.' | b'-' | b'_' | b'[' | b']' | b'@' | b'+' | b'=' | b',' | b'%'
-            )
-    });
-    if !chars_ok {
-        return Err(ValidationError::InvalidPrinterUri(uri.to_string()));
+    if let Some(path) = path_part {
+        if !is_valid_cups_path(path) {
+            return Err(ValidationError::InvalidPrinterUri(uri.to_string()));
+        }
     }
 
     Ok(())
+}
+
+fn is_valid_cups_authority(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority.bytes().any(|b| {
+            b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'@' | b'?' | b'#')
+        })
+    {
+        return false;
+    }
+
+    let (host, opt_port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((v6_str, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if v6_str.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(port_str) = tail.strip_prefix(':') else {
+            return false;
+        };
+        return is_valid_port(port_str);
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return false;
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        }
+    };
+
+    let host_ok = host.parse::<std::net::Ipv4Addr>().is_ok() || is_valid_rfc1123_hostname(host);
+    if !host_ok {
+        return false;
+    }
+
+    match opt_port {
+        Some(port_str) => is_valid_port(port_str),
+        None => true,
+    }
+}
+
+fn is_valid_port(port_str: &str) -> bool {
+    if port_str.is_empty() || port_str.len() > 5 || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    port_str.parse::<u16>().is_ok_and(|port| port >= 1)
+}
+
+fn is_valid_cups_path(path: &str) -> bool {
+    if path.contains("..") {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return false;
+            }
+            let h1 = bytes[i + 1];
+            let h2 = bytes[i + 2];
+            if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+                return false;
+            }
+            let hex = [h1, h2];
+            let decoded =
+                u8::from_str_radix(std::str::from_utf8(&hex).unwrap_or("00"), 16).unwrap_or(0);
+            if decoded < 0x20 || decoded == 0x7f {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        let char_ok = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'.' | b'-' | b'_' | b'+' | b'=' | b',' | b':');
+        if !char_ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn validate_printer_paper(paper: &str) -> Result<(), ValidationError> {
@@ -516,7 +605,10 @@ pub fn render_apply_script(
     let mut s = String::with_capacity(4096);
     s.push_str("#!/usr/bin/env bash\n");
     s.push_str("# LinMove auditable system-layer apply script (no secrets stored)\n");
-    s.push_str("set -euo pipefail\n\n");
+    s.push_str("set -euo pipefail\n");
+    s.push_str("export PATH=/usr/sbin:/usr/bin:/sbin:/bin\n");
+    s.push_str("export LC_ALL=C LANG=C\n");
+    s.push_str("umask 077\n\n");
     s.push_str("if [ \"$(id -u)\" -ne 0 ]; then\n");
     s.push_str(
         "  echo \"LinMove: please run this script as root, e.g.: sudo bash \\\"$0\\\"\" >&2\n",
@@ -543,8 +635,26 @@ pub fn render_apply_script(
     ));
 
     s.push_str(
-        "install -d -m 0700 \"$BACKUP_DIR\" \"$BACKUP_DIR/etc\"\n\
-         install -d -m 0755 \"$JOURNAL_DIR\"\n\n\
+        "ensure_no_symlink_dir() {\n\
+           local dir=\"$1\"\n\
+           local mode=\"$2\"\n\
+           if [ -L \"$dir\" ]; then\n\
+             echo \"LinMove: refusing symlink directory $dir\" >&2\n\
+             exit 1\n\
+           fi\n\
+           if [ ! -d \"$dir\" ]; then\n\
+             install -d -m \"$mode\" \"$dir\"\n\
+           fi\n\
+         }\n\n\
+         if [ -e \"$JOURNAL_PATH\" ] || [ -L \"$JOURNAL_PATH\" ] || [ -e \"$BACKUP_DIR\" ] || [ -L \"$BACKUP_DIR\" ]; then\n\
+           echo \"LinMove: session '$SESSION_ID' already exists at $JOURNAL_PATH or $BACKUP_DIR; refusing to overwrite existing backups/journal\" >&2\n\
+           exit 1\n\
+         fi\n\n\
+         ensure_no_symlink_dir /var/backups/linmove 0700\n\
+         ensure_no_symlink_dir \"$BACKUP_DIR\" 0700\n\
+         ensure_no_symlink_dir \"$BACKUP_DIR/etc\" 0700\n\
+         ensure_no_symlink_dir /var/lib/linmove 0755\n\
+         ensure_no_symlink_dir \"$JOURNAL_DIR\" 0755\n\n\
          FILE_RECORDS_JSON=()\n\
          INSTALLED_PKGS_JSON=()\n\
          INSTALLED_SNAPS_JSON=()\n\
@@ -552,6 +662,12 @@ pub fn render_apply_script(
          CREATED_PRINTERS_JSON=()\n\
          PREV_DEFAULT_PRINTER=''\n\
          ADDED_GROUPS_JSON=()\n\
+         GPU_STARTED=0\n\
+         GPU_DRIVER_TOKEN=''\n\
+         GPU_INITRAMFS_TOKEN=''\n\
+         MODPROBE_PRE_FILES=()\n\
+         MODPROBE_RECORDS_JSON=()\n\
+         GPU_PKGS_JSON=()\n\
          GPU_JOURNAL_JSON='null'\n\n\
          join_json_array() {\n\
            local out='['\n\
@@ -574,7 +690,44 @@ pub fn render_apply_script(
            v=\"${v//\\\"/\\\\\\\"}\"\n\
            printf '\"%s\"' \"$v\"\n\
          }\n\n\
+         scan_new_modprobe_files() {\n\
+           if [ -d /etc/modprobe.d ] && [ ! -L /etc/modprobe.d ]; then\n\
+             local f base seen old rec\n\
+             for f in /etc/modprobe.d/*; do\n\
+               [ -e \"$f\" ] || continue\n\
+               [ ! -L \"$f\" ] && [ -f \"$f\" ] || continue\n\
+               base=$(basename \"$f\")\n\
+               seen=0\n\
+               if [ \"${#MODPROBE_PRE_FILES[@]}\" -gt 0 ]; then\n\
+                 for old in \"${MODPROBE_PRE_FILES[@]}\"; do\n\
+                   if [ \"$old\" = \"$base\" ]; then seen=1; break; fi\n\
+                 done\n\
+               fi\n\
+               if [ \"$seen\" -eq 0 ]; then\n\
+                 MODPROBE_PRE_FILES+=(\"$base\")\n\
+                 rec=\"{\\\"target_path\\\":$(json_str \"$f\"),\\\"backup_path\\\":null,\\\"created_new\\\":true,\\\"original_mode\\\":null}\"\n\
+                 MODPROBE_RECORDS_JSON+=(\"$rec\")\n\
+               fi\n\
+             done\n\
+           fi\n\
+         }\n\n\
+         update_gpu_journal() {\n\
+           if [ \"$GPU_STARTED\" -ne 1 ]; then return; fi\n\
+           local modprobe_json='[]'\n\
+           local gpu_pkgs_json='[]'\n\
+           if [ \"${#MODPROBE_RECORDS_JSON[@]}\" -gt 0 ]; then modprobe_json=$(join_json_array \"${MODPROBE_RECORDS_JSON[@]}\"); fi\n\
+           if [ \"${#GPU_PKGS_JSON[@]}\" -gt 0 ]; then gpu_pkgs_json=$(join_json_array \"${GPU_PKGS_JSON[@]}\"); fi\n\
+           GPU_JOURNAL_JSON=\"{\\\"driver_action\\\":$(json_str \"$GPU_DRIVER_TOKEN\"),\\\"installed_packages\\\":${gpu_pkgs_json},\\\"modprobe_backups\\\":${modprobe_json},\\\"initramfs_tool\\\":$(json_str \"$GPU_INITRAMFS_TOKEN\")}\"\n\
+         }\n\n\
          write_journal() {\n\
+           if [ \"$GPU_STARTED\" -eq 1 ]; then\n\
+             scan_new_modprobe_files || true\n\
+             update_gpu_journal || true\n\
+           fi\n\
+           if [ -L \"$JOURNAL_PATH\" ]; then\n\
+             echo \"LinMove: refusing symlink journal $JOURNAL_PATH\" >&2\n\
+             return 1\n\
+           fi\n\
            local files_json='[]'\n\
            local pkgs_json='[]'\n\
            local snaps_json='[]'\n\
@@ -621,10 +774,15 @@ pub fn render_apply_script(
              echo \"LinMove: refusing to modify symlink $target\" >&2\n\
              exit 1\n\
            fi\n\
-           if [ -e \"$target\" ]; then\n\
+           if [ -e \"$target\" ] && [ ! -f \"$target\" ]; then\n\
+             echo \"LinMove: refusing non-regular target $target\" >&2\n\
+             exit 1\n\
+           fi\n\
+           if [ -f \"$target\" ]; then\n\
              local bpath=\"${BACKUP_DIR}/${rel}\"\n\
-             install -d -m 0700 \"$(dirname \"$bpath\")\"\n\
+             ensure_no_symlink_dir \"$(dirname \"$bpath\")\" 0700\n\
              cp -p \"$target\" \"$bpath\"\n\
+             chmod 0600 \"$bpath\"\n\
              local mode_oct\n\
              mode_oct=$(stat -c '%a' \"$target\")\n\
              local mode_dec=$((8#${mode_oct}))\n\
@@ -683,7 +841,7 @@ fn render_packages_section(s: &mut String, plan: &SystemOpsPlan) {
             for pkg in &plan.install_packages {
                 let q = bash_single_quote(pkg);
                 s.push_str(&format!(
-                    "if ! dpkg-query -W -f='${{Status}}' -- {q} 2>/dev/null | grep -q '^install ok installed$'; then\n  TO_INSTALL_PKGS+=({q})\nfi\n"
+                    "if ! dpkg-query -W -f='${{Status}}' -- {q} 2>/dev/null | grep -Eq '^(install|hold) ok installed$'; then\n  TO_INSTALL_PKGS+=({q})\nfi\n"
                 ));
             }
             s.push_str(
@@ -849,7 +1007,7 @@ fn render_groups_section(s: &mut String, plan: &SystemOpsPlan) {
 
 fn render_ntsync_section(s: &mut String, session_id: &str) {
     s.push_str("# --- Kernel ntsync module ---\n");
-    s.push_str("install -d -m 0755 /etc/modules-load.d\n");
+    s.push_str("ensure_no_symlink_dir /etc/modules-load.d 0755\n");
     s.push_str("backup_and_record_file /etc/modules-load.d/99-linmove-ntsync.conf\n");
     s.push_str(&format!(
         "tmp_ntsync=$(mktemp /etc/modules-load.d/.99-linmove-ntsync.conf.tmp.XXXXXX)\n\
@@ -862,7 +1020,7 @@ fn render_ntsync_section(s: &mut String, session_id: &str) {
 
 fn render_sysctl_section(s: &mut String, session_id: &str) {
     s.push_str("# --- sysctl vm.max_map_count ---\n");
-    s.push_str("install -d -m 0755 /etc/sysctl.d\n");
+    s.push_str("ensure_no_symlink_dir /etc/sysctl.d 0755\n");
     s.push_str("backup_and_record_file /etc/sysctl.d/99-linmove-gaming.conf\n");
     s.push_str(&format!(
         "tmp_sysctl=$(mktemp /etc/sysctl.d/.99-linmove-gaming.conf.tmp.XXXXXX)\n\
@@ -875,7 +1033,8 @@ fn render_sysctl_section(s: &mut String, session_id: &str) {
 
 fn render_networkmanager_section(s: &mut String, plan: &SystemOpsPlan, session_id: &str) {
     s.push_str("# --- NetworkManager Safe Tweaks ---\n");
-    s.push_str("install -d -m 0755 /etc/NetworkManager/conf.d\n");
+    s.push_str("ensure_no_symlink_dir /etc/NetworkManager 0755\n");
+    s.push_str("ensure_no_symlink_dir /etc/NetworkManager/conf.d 0755\n");
     if plan.wifi_powersave_disable {
         s.push_str(
             "backup_and_record_file /etc/NetworkManager/conf.d/99-linmove-wifi-powersave.conf\n",
@@ -907,32 +1066,46 @@ fn render_networkmanager_section(s: &mut String, plan: &SystemOpsPlan, session_i
 }
 
 fn render_gpu_section(s: &mut String, action: GpuDriverAction) {
+    let initramfs_token = match action {
+        GpuDriverAction::UbuntuDrivers => "update_initramfs",
+        GpuDriverAction::FedoraNvidiaAkmod => "dracut",
+        GpuDriverAction::ArchNvidiaDkms | GpuDriverAction::ArchNvidia => "mkinitcpio",
+    };
+
     s.push_str("# --- GPU Driver Installation & modprobe.d Backup ---\n");
-    s.push_str(
-        "MODPROBE_PRE_FILES=()\n\
-         MODPROBE_RECORDS_JSON=()\n\
+    s.push_str(&format!(
+        "GPU_STARTED=1\n\
+         GPU_DRIVER_TOKEN={}\n\
+         GPU_INITRAMFS_TOKEN={}\n\
+         if [ -L /etc/modprobe.d ]; then\n\
+           echo \"LinMove: refusing symlink directory /etc/modprobe.d\" >&2\n\
+           exit 1\n\
+         fi\n\
          if [ -d /etc/modprobe.d ]; then\n\
-           install -d -m 0700 \"$BACKUP_DIR/etc/modprobe.d\"\n\
+           ensure_no_symlink_dir \"$BACKUP_DIR/etc/modprobe.d\" 0700\n\
            for f in /etc/modprobe.d/*; do\n\
              [ -e \"$f\" ] || continue\n\
              [ ! -L \"$f\" ] && [ -f \"$f\" ] || continue\n\
              base=$(basename \"$f\")\n\
              MODPROBE_PRE_FILES+=(\"$base\")\n\
              cp -p \"$f\" \"$BACKUP_DIR/etc/modprobe.d/$base\"\n\
+             chmod 0600 \"$BACKUP_DIR/etc/modprobe.d/$base\"\n\
              mode_oct=$(stat -c '%a' \"$f\")\n\
-             mode_dec=$((8#${mode_oct}))\n\
-             MODPROBE_RECORDS_JSON+=(\"{\\\"target_path\\\":$(json_str \"$f\"),\\\"backup_path\\\":$(json_str \"$BACKUP_DIR/etc/modprobe.d/$base\"),\\\"created_new\\\":false,\\\"original_mode\\\":${mode_dec}}\")\n\
+             mode_dec=$((8#${{mode_oct}}))\n\
+             MODPROBE_RECORDS_JSON+=(\"{{\\\"target_path\\\":$(json_str \"$f\"),\\\"backup_path\\\":$(json_str \"$BACKUP_DIR/etc/modprobe.d/$base\"),\\\"created_new\\\":false,\\\"original_mode\\\":${{mode_dec}}}}\")\n\
            done\n\
          fi\n\
-         GPU_PKGS_JSON=()\n",
-    );
+         update_gpu_journal\n",
+        bash_single_quote(action.as_token()),
+        bash_single_quote(initramfs_token),
+    ));
 
-    let initramfs_token = match action {
+    match action {
         GpuDriverAction::UbuntuDrivers => {
             s.push_str(
-                "PRE_NV=$(dpkg-query -W -f='${Package}\\n' 'nvidia*' 'libnvidia*' 2>/dev/null | sort -u || true)\n\
-                 ubuntu-drivers install\n\
-                 POST_NV=$(dpkg-query -W -f='${Package}\\n' 'nvidia*' 'libnvidia*' 2>/dev/null | sort -u || true)\n\
+                "PRE_NV=$(dpkg-query -W -f='${db:Status-Abbrev}\\t${Package}\\t${binary:Package}\\n' 'nvidia*' 'libnvidia*' 'xserver-xorg-video-nvidia*' 2>/dev/null | awk -F'\\t' '$1 ~ /^[ih]i ?$/ { pkg = ($3 ~ /:i386$/) ? $3 : $2; print pkg }' | sort -u || true)\n\
+                 DEBIAN_FRONTEND=noninteractive ubuntu-drivers install\n\
+                 POST_NV=$(dpkg-query -W -f='${db:Status-Abbrev}\\t${Package}\\t${binary:Package}\\n' 'nvidia*' 'libnvidia*' 'xserver-xorg-video-nvidia*' 2>/dev/null | awk -F'\\t' '$1 ~ /^[ih]i ?$/ { pkg = ($3 ~ /:i386$/) ? $3 : $2; print pkg }' | sort -u || true)\n\
                  while IFS= read -r pkg; do\n\
                    [ -n \"$pkg\" ] || continue\n\
                    if ! printf '%s\\n' \"$PRE_NV\" | grep -Fxq -- \"$pkg\"; then\n\
@@ -940,12 +1113,15 @@ fn render_gpu_section(s: &mut String, action: GpuDriverAction) {
                    fi\n\
                  done <<< \"$POST_NV\"\n",
             );
-            "update_initramfs"
         }
         GpuDriverAction::FedoraNvidiaAkmod => {
             s.push_str(
                 "if ! rpm -q rpmfusion-nonfree-release >/dev/null 2>&1; then\n\
                    FED_VER=$(rpm -E %fedora)\n\
+                   if [[ ! \"$FED_VER\" =~ ^[0-9]{1,3}$ ]]; then\n\
+                     echo \"LinMove: invalid Fedora release version '$FED_VER'\" >&2\n\
+                     exit 1\n\
+                   fi\n\
                    if ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then\n\
                      dnf install -y \"https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-${FED_VER}.noarch.rpm\" \"https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-${FED_VER}.noarch.rpm\"\n\
                      ADDED_REPO_PKGS_JSON+=(\"\\\"rpmfusion-free-release\\\"\" \"\\\"rpmfusion-nonfree-release\\\"\")\n\
@@ -964,7 +1140,6 @@ fn render_gpu_section(s: &mut String, action: GpuDriverAction) {
                    for pkg in \"${GPU_TO_INSTALL[@]}\"; do GPU_PKGS_JSON+=(\"$(json_str \"$pkg\")\"); done\n\
                  fi\n",
             );
-            "dracut"
         }
         GpuDriverAction::ArchNvidiaDkms | GpuDriverAction::ArchNvidia => {
             let pkgs = match action {
@@ -982,37 +1157,13 @@ fn render_gpu_section(s: &mut String, action: GpuDriverAction) {
                    for pkg in \"${{GPU_TO_INSTALL[@]}}\"; do GPU_PKGS_JSON+=(\"$(json_str \"$pkg\")\"); done\n\
                  fi\n"
             ));
-            "mkinitcpio"
         }
-    };
+    }
 
     s.push_str(
-        "if [ -d /etc/modprobe.d ]; then\n\
-           for f in /etc/modprobe.d/*; do\n\
-             [ -e \"$f\" ] || continue\n\
-             [ ! -L \"$f\" ] && [ -f \"$f\" ] || continue\n\
-             base=$(basename \"$f\")\n\
-             seen=0\n\
-             if [ \"${#MODPROBE_PRE_FILES[@]}\" -gt 0 ]; then\n\
-               for old in \"${MODPROBE_PRE_FILES[@]}\"; do\n\
-                 if [ \"$old\" = \"$base\" ]; then seen=1; break; fi\n\
-               done\n\
-             fi\n\
-             if [ \"$seen\" -eq 0 ]; then\n\
-               MODPROBE_RECORDS_JSON+=(\"{\\\"target_path\\\":$(json_str \"$f\"),\\\"backup_path\\\":null,\\\"created_new\\\":true,\\\"original_mode\\\":null}\")\n\
-             fi\n\
-           done\n\
-         fi\n\
-         modprobe_json='[]'\n\
-         gpu_pkgs_json='[]'\n\
-         if [ \"${#MODPROBE_RECORDS_JSON[@]}\" -gt 0 ]; then modprobe_json=$(join_json_array \"${MODPROBE_RECORDS_JSON[@]}\"); fi\n\
-         if [ \"${#GPU_PKGS_JSON[@]}\" -gt 0 ]; then gpu_pkgs_json=$(join_json_array \"${GPU_PKGS_JSON[@]}\"); fi\n",
+        "scan_new_modprobe_files\n\
+         update_gpu_journal\n\n",
     );
-    s.push_str(&format!(
-        "GPU_JOURNAL_JSON=\"{{\\\"driver_action\\\":\\\"{}\\\",\\\"installed_packages\\\":${{gpu_pkgs_json}},\\\"modprobe_backups\\\":${{modprobe_json}},\\\"initramfs_tool\\\":\\\"{}\\\"}}\"\n\n",
-        action.as_token(),
-        initramfs_token
-    ));
 }
 
 fn bash_single_quote(value: &str) -> String {
