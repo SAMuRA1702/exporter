@@ -1,0 +1,31 @@
+[package]
+name = "linmove"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "linmove"
+path = "src/lib.rs"
+
+[[bin]]
+name = "linmove"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+linmove-core = { path = "../crates/linmove-core" }
+nix = { version = "0.32", features = ["signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+zeroize = "1"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dev-dependencies]
+linmove-core = { path = "../crates/linmove-core", features = ["test-helpers"] }
+tempfile = "3"

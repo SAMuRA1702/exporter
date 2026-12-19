@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/linmove-core", "crates/linmove-helper"]
+members = ["crates/linmove-core", "crates/linmove-helper", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
