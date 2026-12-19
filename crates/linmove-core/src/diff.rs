@@ -20,6 +20,7 @@ use crate::model::{
     CupsPrinter, DeKind, DeTransferPlan, DistroFamily, HomeEntry, HostEntry, KeyringBackend,
     MigrationPlan, SystemOpsPlan, SystemProfile, TransferItem,
 };
+use crate::offline::is_valid_flatpak_id;
 use crate::os_adapter::{diff_packages, parse_os_release, probe_local_os};
 use crate::safety::{
     check_excluded, query_available_space, scan_home_directories, validate_target_path,
@@ -943,4 +944,405 @@ fn measure_dir_safe(
         }
     }
     total
+}
+
+/// Returns `true` if `rel` is a DE-specific (non-generic) configuration/theme/extension path.
+pub fn is_de_only_path(rel: &str) -> bool {
+    let trimmed = rel.trim_end_matches('/');
+    if is_generic_de_entry(trimmed) {
+        return false;
+    }
+    if is_kde_de_entry(trimmed) || is_gnome_de_entry(trimmed) {
+        return true;
+    }
+    const DE_ONLY_PREFIXES: &[&str] = &[
+        ".local/share/plasma/",
+        ".local/share/color-schemes/",
+        ".local/share/aurorae/",
+        ".local/share/wallpapers/",
+        ".local/share/backgrounds/",
+        ".local/share/themes/",
+        ".themes/",
+        ".local/share/gnome-shell/extensions/",
+        ".config/Kvantum/",
+        ".local/share/Kvantum/",
+        ".config/gtk-3.0/",
+        ".config/gtk-4.0/",
+        ".config/systemd/user/",
+    ];
+    DE_ONLY_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// Expands and filters `plan.items` against `sender_home` before starting `run_sender`:
+/// - drops DE-only items when `!plan.de_transfer.enabled_by_default`
+/// - adds existing `.var/app/<id>` for selected `plan.flatpaks` and `.local/share/flatpak/overrides`
+/// - syncs selected `plan.appimages` (+ `desktop_entry`) and excludes deselected AppImages under `Applications`
+pub fn expand_transfer_items(plan: &MigrationPlan, sender_home: &Path) -> Vec<TransferItem> {
+    let Ok(canonical_home) = fs::canonicalize(sender_home) else {
+        return plan
+            .items
+            .iter()
+            .filter(|item| check_excluded(Path::new(&item.rel_path)).is_none())
+            .filter(|item| {
+                plan.de_transfer.enabled_by_default
+                    || (!is_de_only_path(&item.rel_path)
+                        && (!plan.de_transfer.items.contains(&item.rel_path)
+                            || is_generic_de_entry(&item.rel_path)))
+            })
+            .cloned()
+            .collect();
+    };
+
+    let selected_appimages: HashSet<String> = plan
+        .appimages
+        .iter()
+        .filter_map(|app| normalize_home_rel_path(&app.path, sender_home, &canonical_home))
+        .collect();
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for item in &plan.items {
+        let Some(norm_rel) = normalize_home_rel_path(&item.rel_path, sender_home, &canonical_home)
+        else {
+            continue;
+        };
+        if check_excluded(Path::new(&norm_rel)).is_some() {
+            continue;
+        }
+        if !plan.de_transfer.enabled_by_default
+            && (is_de_only_path(&norm_rel)
+                || (plan.de_transfer.items.iter().any(|d| d == &norm_rel)
+                    && !is_generic_de_entry(&norm_rel)))
+        {
+            continue;
+        }
+
+        if item.is_dir && (norm_rel == "Applications" || norm_rel.starts_with("Applications/")) {
+            if let Ok(resolved_dir) = validate_target_path(&canonical_home, Path::new(&norm_rel)) {
+                let mut visit_check = HashSet::new();
+                if dir_contains_deselected_appimage(
+                    &resolved_dir,
+                    Path::new(&norm_rel),
+                    &canonical_home,
+                    &selected_appimages,
+                    &mut visit_check,
+                ) {
+                    let mut visit_expand = HashSet::new();
+                    expand_applications_dir_excluding_deselected(
+                        &resolved_dir,
+                        Path::new(&norm_rel),
+                        &canonical_home,
+                        &selected_appimages,
+                        &mut visit_expand,
+                        &mut out,
+                        &mut seen,
+                    );
+                    continue;
+                }
+            }
+        }
+
+        if seen.insert(norm_rel.clone()) {
+            let mut cloned = item.clone();
+            cloned.rel_path = norm_rel;
+            out.push(cloned);
+        }
+    }
+
+    for app in &plan.flatpaks {
+        if !is_valid_flatpak_id(&app.id) {
+            continue;
+        }
+        let rel = format!(".var/app/{}", app.id);
+        let rel_path = Path::new(&rel);
+        if check_excluded(rel_path).is_some() || is_covered_by_items(&rel, &out) {
+            continue;
+        }
+        let Ok(resolved) = validate_target_path(&canonical_home, rel_path) else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&resolved) else {
+            continue;
+        };
+        if (meta.is_dir() || meta.is_file()) && seen.insert(rel.clone()) {
+            out.push(TransferItem {
+                rel_path: rel,
+                size_bytes: if meta.is_dir() {
+                    app.data_bytes
+                } else {
+                    meta.len()
+                },
+                is_dir: meta.is_dir(),
+                category: "apps".to_string(),
+            });
+        }
+    }
+
+    if !plan.flatpaks.is_empty() {
+        let overrides_rel = ".local/share/flatpak/overrides";
+        let overrides_path = Path::new(overrides_rel);
+        if check_excluded(overrides_path).is_none() && !is_covered_by_items(overrides_rel, &out) {
+            if let Ok(resolved) = validate_target_path(&canonical_home, overrides_path) {
+                if let Ok(meta) = fs::symlink_metadata(&resolved) {
+                    if (meta.is_dir() || meta.is_file()) && seen.insert(overrides_rel.to_string()) {
+                        out.push(TransferItem {
+                            rel_path: overrides_rel.to_string(),
+                            size_bytes: if meta.is_dir() { 0 } else { meta.len() },
+                            is_dir: meta.is_dir(),
+                            category: "apps".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    for app in &plan.appimages {
+        if let Some(rel) = normalize_home_rel_path(&app.path, sender_home, &canonical_home) {
+            push_existing_home_item(&canonical_home, &rel, "apps", &mut out, &mut seen);
+        }
+        if let Some(desktop) = app.desktop_entry.as_deref() {
+            if let Some(rel) = normalize_home_rel_path(desktop, sender_home, &canonical_home) {
+                push_existing_home_item(&canonical_home, &rel, "apps", &mut out, &mut seen);
+            }
+        }
+    }
+
+    out
+}
+
+fn push_existing_home_item(
+    canonical_home: &Path,
+    rel: &str,
+    category: &str,
+    out: &mut Vec<TransferItem>,
+    seen: &mut HashSet<String>,
+) {
+    let rel_path = Path::new(rel);
+    if check_excluded(rel_path).is_some() || is_covered_by_items(rel, out) {
+        return;
+    }
+    let Ok(resolved) = validate_target_path(canonical_home, rel_path) else {
+        return;
+    };
+    let Ok(meta) = fs::symlink_metadata(&resolved) else {
+        return;
+    };
+    if (meta.is_file() || meta.is_dir() || meta.file_type().is_symlink())
+        && seen.insert(rel.to_string())
+    {
+        out.push(TransferItem {
+            rel_path: rel.to_string(),
+            size_bytes: if meta.is_dir() { 0 } else { meta.len() },
+            is_dir: meta.is_dir(),
+            category: category.to_string(),
+        });
+    }
+}
+
+fn normalize_home_rel_path(raw: &str, sender_home: &Path, canonical_home: &Path) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    let rel_path = if raw_path.is_absolute() {
+        raw_path
+            .strip_prefix(canonical_home)
+            .or_else(|_| raw_path.strip_prefix(sender_home))
+            .ok()?
+    } else {
+        raw_path
+    };
+
+    let mut parts = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(p) => parts.push(p.to_str()?.to_string()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn is_appimage_rel_path(rel: &Path) -> bool {
+    rel.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
+}
+
+fn dir_contains_deselected_appimage(
+    dir_path: &Path,
+    rel_dir: &Path,
+    canonical_home: &Path,
+    selected_appimages: &HashSet<String>,
+    visited: &mut HashSet<(u64, u64)>,
+) -> bool {
+    let Ok(dir_meta) = fs::symlink_metadata(dir_path) else {
+        return false;
+    };
+    if !dir_meta.file_type().is_dir() || !visited.insert((dir_meta.dev(), dir_meta.ino())) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir_path) else {
+        return false;
+    };
+
+    for entry in entries.flatten() {
+        let child_rel = rel_dir.join(entry.file_name());
+        if check_excluded(&child_rel).is_some() {
+            continue;
+        }
+        let child_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&child_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let Ok(resolved) = validate_target_path(canonical_home, &child_rel) else {
+                continue;
+            };
+            if is_appimage_rel_path(&child_rel) {
+                let rel_str = child_rel.to_string_lossy();
+                if !selected_appimages.contains(rel_str.as_ref()) {
+                    return true;
+                }
+            } else if resolved.is_dir()
+                && dir_contains_deselected_appimage(
+                    &resolved,
+                    &child_rel,
+                    canonical_home,
+                    selected_appimages,
+                    visited,
+                )
+            {
+                return true;
+            }
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            if dir_contains_deselected_appimage(
+                &child_path,
+                &child_rel,
+                canonical_home,
+                selected_appimages,
+                visited,
+            ) {
+                return true;
+            }
+        } else if meta.file_type().is_file() && is_appimage_rel_path(&child_rel) {
+            let rel_str = child_rel.to_string_lossy();
+            if !selected_appimages.contains(rel_str.as_ref()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expand_applications_dir_excluding_deselected(
+    dir_path: &Path,
+    rel_dir: &Path,
+    canonical_home: &Path,
+    selected_appimages: &HashSet<String>,
+    visited: &mut HashSet<(u64, u64)>,
+    out: &mut Vec<TransferItem>,
+    seen: &mut HashSet<String>,
+) {
+    let Ok(dir_meta) = fs::symlink_metadata(dir_path) else {
+        return;
+    };
+    if !dir_meta.file_type().is_dir() || !visited.insert((dir_meta.dev(), dir_meta.ino())) {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir_path) else {
+        return;
+    };
+    let mut children: Vec<_> = read_dir.flatten().collect();
+    children.sort_by_key(|a| a.file_name());
+
+    for entry in children {
+        let child_rel = rel_dir.join(entry.file_name());
+        if check_excluded(&child_rel).is_some() {
+            continue;
+        }
+        let Some(rel_str) = child_rel.to_str().map(ToString::to_string) else {
+            continue;
+        };
+        let child_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&child_path) else {
+            continue;
+        };
+
+        if meta.file_type().is_symlink() {
+            if validate_target_path(canonical_home, &child_rel).is_err() {
+                continue;
+            }
+            if is_appimage_rel_path(&child_rel) && !selected_appimages.contains(&rel_str) {
+                continue;
+            }
+            if seen.insert(rel_str.clone()) {
+                out.push(TransferItem {
+                    rel_path: rel_str,
+                    size_bytes: meta.len(),
+                    is_dir: false,
+                    category: "apps".to_string(),
+                });
+            }
+            continue;
+        }
+
+        if meta.file_type().is_dir() {
+            let mut sub_visit = HashSet::new();
+            if dir_contains_deselected_appimage(
+                &child_path,
+                &child_rel,
+                canonical_home,
+                selected_appimages,
+                &mut sub_visit,
+            ) {
+                expand_applications_dir_excluding_deselected(
+                    &child_path,
+                    &child_rel,
+                    canonical_home,
+                    selected_appimages,
+                    visited,
+                    out,
+                    seen,
+                );
+            } else if seen.insert(rel_str.clone()) {
+                out.push(TransferItem {
+                    rel_path: rel_str,
+                    size_bytes: 0,
+                    is_dir: true,
+                    category: "files".to_string(),
+                });
+            }
+        } else if meta.file_type().is_file() {
+            if is_appimage_rel_path(&child_rel) && !selected_appimages.contains(&rel_str) {
+                continue;
+            }
+            if seen.insert(rel_str.clone()) {
+                out.push(TransferItem {
+                    rel_path: rel_str,
+                    size_bytes: meta.len(),
+                    is_dir: false,
+                    category: if is_appimage_rel_path(&child_rel) {
+                        "apps".to_string()
+                    } else {
+                        "files".to_string()
+                    },
+                });
+            }
+        }
+    }
 }

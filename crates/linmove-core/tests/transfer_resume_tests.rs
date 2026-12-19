@@ -174,6 +174,8 @@ async fn framing_roundtrips_variants_compresses_chunks_and_rejects_oversized_or_
             peer_hostname: "sender-box".into(),
             role: Role::Sender,
             protocol_version: 1,
+            total_files: 1,
+            total_bytes: 1024,
         },
         WireFrame::FileMeta {
             file_index: 0,
@@ -783,6 +785,8 @@ async fn receiver_rejects_excluded_paths_traversal_and_escaping_symlinks() {
                 peer_hostname: "evil".into(),
                 role: Role::Sender,
                 protocol_version: 1,
+                total_files: 1,
+                total_bytes: 0,
             },
         )
         .await
@@ -1328,6 +1332,8 @@ async fn regression_rejects_symlink_depth_mismatch_and_posix_dotdot_escape() {
                 peer_hostname: "evil".into(),
                 role: Role::Sender,
                 protocol_version: 1,
+                total_files: 1,
+                total_bytes: 0,
             },
         )
         .await
@@ -1418,6 +1424,8 @@ async fn regression_rejects_symlink_depth_mismatch_and_posix_dotdot_escape() {
                 peer_hostname: "evil".into(),
                 role: Role::Sender,
                 protocol_version: 1,
+                total_files: 1,
+                total_bytes: 0,
             },
         )
         .await
@@ -1550,6 +1558,8 @@ async fn regression_rejects_quarantine_and_authorized_keys_via_internal_symlink(
             peer_hostname: "evil".into(),
             role: Role::Sender,
             protocol_version: 1,
+            total_files: 2,
+            total_bytes: 20,
         },
     )
     .await
@@ -1941,6 +1951,8 @@ async fn regression_rejects_mismatched_chunk_count_chunk_len_and_special_file_ov
                 peer_hostname: "evil".into(),
                 role: Role::Sender,
                 protocol_version: 1,
+                total_files: 1,
+                total_bytes: 0,
             },
         )
         .await
@@ -1996,6 +2008,8 @@ async fn regression_rejects_mismatched_chunk_count_chunk_len_and_special_file_ov
                 peer_hostname: "evil".into(),
                 role: Role::Sender,
                 protocol_version: 1,
+                total_files: 1,
+                total_bytes: 0,
             },
         )
         .await
@@ -2414,6 +2428,8 @@ async fn regression_paused_receiver_rejects_excessive_in_flight_frames() {
             peer_hostname: format!("peer-{i}"),
             role: Role::Sender,
             protocol_version: 1,
+            total_files: 0,
+            total_bytes: 0,
         };
         if write_frame(&mut s_stream, &frame).await.is_err() {
             break;
@@ -2425,4 +2441,243 @@ async fn regression_paused_receiver_rejects_excessive_in_flight_frames() {
         .expect("receiver must reject frame flood promptly")
         .unwrap();
     assert!(matches!(recv_res, Err(TransferError::Protocol(_))));
+}
+
+#[tokio::test]
+async fn receiver_preserves_0555_dir_permissions_and_mtime_with_child_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_home = tmp.path().join("src");
+    let dst_home = tmp.path().join("dst");
+    let src_state = tmp.path().join("src_state");
+    let dst_state = tmp.path().join("dst_state");
+    let backup_dir = tmp.path().join("backup");
+
+    fs::create_dir_all(src_home.join("ro_dir/nested")).unwrap();
+    fs::create_dir_all(&dst_home).unwrap();
+
+    let child = src_home.join("ro_dir/nested/file.txt");
+    fs::write(&child, b"inside readonly dir").unwrap();
+
+    let expected_mtime = 1_650_000_000i64;
+    set_mtime_secs(&src_home.join("ro_dir/nested"), expected_mtime);
+    set_mtime_secs(&src_home.join("ro_dir"), expected_mtime);
+    fs::set_permissions(
+        src_home.join("ro_dir/nested"),
+        fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    fs::set_permissions(src_home.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+
+    let (s_stream, r_stream) = tokio::io::duplex(256 * 1024);
+    let (_s_tx, s_ctrl) = watch::channel(TransferControl::Running);
+    let (_r_tx, r_ctrl) = watch::channel(TransferControl::Running);
+
+    let s_handle = tokio::spawn(run_sender(
+        s_stream,
+        SenderConfig {
+            session_id: "sess-ro-dir".into(),
+            local_hostname: "old".into(),
+            source_home: src_home.clone(),
+            items: vec![TransferItem {
+                rel_path: "ro_dir".into(),
+                size_bytes: 0,
+                is_dir: true,
+                category: "files".into(),
+            }],
+            state_dir: src_state,
+        },
+        s_ctrl,
+        |_| {},
+    ));
+
+    let r_handle = tokio::spawn(run_receiver(
+        r_stream,
+        ReceiverConfig {
+            session_id: "sess-ro-dir".into(),
+            local_hostname: "new".into(),
+            dest_home: dst_home.clone(),
+            state_dir: dst_state,
+            backup_dir,
+        },
+        r_ctrl,
+        |_| {},
+    ));
+
+    let (s_res, r_res) = tokio::join!(s_handle, r_handle);
+    s_res.unwrap().unwrap();
+    r_res.unwrap().unwrap();
+
+    // Restore write bit on src_home dirs so TempDir cleanup succeeds cleanly
+    let _ = fs::set_permissions(src_home.join("ro_dir"), fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(
+        src_home.join("ro_dir/nested"),
+        fs::Permissions::from_mode(0o755),
+    );
+
+    let dst_dir = dst_home.join("ro_dir");
+    let dst_nested = dst_home.join("ro_dir/nested");
+    assert_eq!(
+        fs::read_to_string(dst_nested.join("file.txt")).unwrap(),
+        "inside readonly dir"
+    );
+
+    use std::os::unix::fs::MetadataExt;
+    let dir_meta = fs::metadata(&dst_dir).unwrap();
+    let nested_meta = fs::metadata(&dst_nested).unwrap();
+    assert_eq!(dir_meta.mode() & 0o777, 0o555);
+    assert_eq!(nested_meta.mode() & 0o777, 0o555);
+    assert_eq!(dir_meta.mtime(), expected_mtime);
+    assert_eq!(nested_meta.mtime(), expected_mtime);
+
+    // Restore write bit on dst_home dirs so TempDir cleanup succeeds cleanly
+    let _ = fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&dst_nested, fs::Permissions::from_mode(0o755));
+}
+
+#[tokio::test]
+async fn receiver_reports_hello_totals_clamped_and_emits_progress_for_zero_byte_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_home = tmp.path().join("src");
+    let dst_home = tmp.path().join("dst");
+    fs::create_dir_all(&src_home).unwrap();
+    fs::create_dir_all(&dst_home).unwrap();
+
+    fs::write(src_home.join("a-empty.txt"), b"").unwrap();
+    fs::write(src_home.join("b-data.txt"), b"1234567890").unwrap();
+
+    let (s_stream, r_stream) = tokio::io::duplex(256 * 1024);
+    let (_s_tx, s_ctrl) = watch::channel(TransferControl::Running);
+    let (_r_tx, r_ctrl) = watch::channel(TransferControl::Running);
+
+    let recv_events: Arc<Mutex<Vec<TransferProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let recv_events_clone = Arc::clone(&recv_events);
+
+    let s_handle = tokio::spawn(run_sender(
+        s_stream,
+        SenderConfig {
+            session_id: "sess-progress-totals".into(),
+            local_hostname: "old".into(),
+            source_home: src_home,
+            items: vec![
+                TransferItem {
+                    rel_path: "a-empty.txt".into(),
+                    size_bytes: 0,
+                    is_dir: false,
+                    category: "files".into(),
+                },
+                TransferItem {
+                    rel_path: "b-data.txt".into(),
+                    size_bytes: 10,
+                    is_dir: false,
+                    category: "files".into(),
+                },
+            ],
+            state_dir: tmp.path().join("src_state"),
+        },
+        s_ctrl,
+        |_| {},
+    ));
+
+    let r_handle = tokio::spawn(run_receiver(
+        r_stream,
+        ReceiverConfig {
+            session_id: "sess-progress-totals".into(),
+            local_hostname: "new".into(),
+            dest_home: dst_home.clone(),
+            state_dir: tmp.path().join("dst_state"),
+            backup_dir: tmp.path().join("backup"),
+        },
+        r_ctrl,
+        move |p| {
+            recv_events_clone.lock().unwrap().push(p);
+        },
+    ));
+
+    let (s_res, r_res) = tokio::join!(s_handle, r_handle);
+    s_res.unwrap().unwrap();
+    r_res.unwrap().unwrap();
+
+    let events = recv_events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].current_path, "a-empty.txt");
+    assert_eq!(events[0].files_done, 1);
+    assert_eq!(events[0].total_files, 2);
+    assert_eq!(events[0].bytes_done, 0);
+    assert_eq!(events[0].total_bytes, 10);
+
+    assert_eq!(events[1].current_path, "b-data.txt");
+    assert_eq!(events[1].files_done, 2);
+    assert_eq!(events[1].total_files, 2);
+    assert_eq!(events[1].bytes_done, 10);
+    assert_eq!(events[1].total_bytes, 10);
+}
+
+#[test]
+fn list_incomplete_sessions_skips_resume_sidecars_and_completed_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path();
+    let sessions_dir = state_dir.join("sessions");
+    let tx_dir = state_dir.join("transactions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    fs::create_dir_all(&tx_dir).unwrap();
+
+    // 1. Completed via `completed: true`
+    let completed_cp = linmove_core::model::SessionCheckpoint {
+        session_id: "sess-done-flag".into(),
+        peer_hostname: "peer".into(),
+        created_at_secs: 5000,
+        completed: true,
+        files: vec![],
+    };
+    fs::write(
+        sessions_dir.join("sess-done-flag.json"),
+        serde_json::to_vec(&completed_cp).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Completed via transaction journal (legacy checkpoint without `completed`)
+    fs::write(
+        sessions_dir.join("sess-done-journal.json"),
+        br#"{"session_id":"sess-done-journal","peer_hostname":"p","created_at_secs":4000,"files":[]}"#,
+    )
+    .unwrap();
+    fs::write(tx_dir.join("sess-done-journal.json"), b"{}").unwrap();
+
+    // 3. Resume sidecar (must be skipped)
+    fs::write(sessions_dir.join("sess-incomplete-old.resume.json"), b"{}").unwrap();
+
+    // 4. Two incomplete sessions
+    let old_inc = linmove_core::model::SessionCheckpoint {
+        session_id: "sess-incomplete-old".into(),
+        peer_hostname: "peer".into(),
+        created_at_secs: 1000,
+        completed: false,
+        files: vec![],
+    };
+    let new_inc = linmove_core::model::SessionCheckpoint {
+        session_id: "sess-incomplete-new".into(),
+        peer_hostname: "peer".into(),
+        created_at_secs: 2000,
+        completed: false,
+        files: vec![],
+    };
+    fs::write(
+        sessions_dir.join("sess-incomplete-old.json"),
+        serde_json::to_vec(&old_inc).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("sess-incomplete-new.json"),
+        serde_json::to_vec(&new_inc).unwrap(),
+    )
+    .unwrap();
+
+    let incomplete = linmove_core::transfer::list_incomplete_sessions(state_dir);
+    assert_eq!(
+        incomplete,
+        vec![
+            "sess-incomplete-new".to_string(),
+            "sess-incomplete-old".to_string()
+        ]
+    );
 }

@@ -131,6 +131,8 @@ pub struct HardwareRecommendation {
     pub gpu: GpuInfo,
     pub driver_summary: String,
     pub install_hint: String,
+    #[serde(default)]
+    pub action_token: Option<String>,
     pub secure_boot_warning: bool,
     pub requires_admin: bool,
 }
@@ -365,6 +367,8 @@ pub struct SessionCheckpoint {
     pub session_id: String,
     pub peer_hostname: String,
     pub created_at_secs: i64,
+    #[serde(default)]
+    pub completed: bool,
     pub files: Vec<FileCheckpoint>,
 }
 

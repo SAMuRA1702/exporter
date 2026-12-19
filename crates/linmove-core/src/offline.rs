@@ -218,6 +218,12 @@ fn has_system_ops_payload(ops: &SystemOpsPlan) -> bool {
         || ops.install_gpu_driver.is_some()
 }
 
+/// Returns `true` if `app_id` is a valid reverse-DNS Flatpak application ID (no leading `-`,
+/// no slashes, no whitespace/control characters).
+pub fn is_valid_flatpak_id(app_id: &str) -> bool {
+    validate_flatpak_id(app_id).is_ok()
+}
+
 /// Validates a Flatpak reverse-DNS application ID against flag/shell/path injection.
 pub(crate) fn validate_flatpak_id(app_id: &str) -> Result<(), ()> {
     if app_id.is_empty()

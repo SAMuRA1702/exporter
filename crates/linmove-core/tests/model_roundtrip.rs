@@ -137,6 +137,7 @@ fn all_shared_models_roundtrip_and_match_wire_contract() {
             },
             driver_summary: "Proprietary driver recommended".into(),
             install_hint: "sudo dnf install akmod-nvidia".into(),
+            action_token: Some("fedora-nvidia-akmod".into()),
             secure_boot_warning: true,
             requires_admin: true,
         }],
@@ -156,6 +157,7 @@ fn all_shared_models_roundtrip_and_match_wire_contract() {
         session_id: "sess-wire".into(),
         peer_hostname: "old-laptop".into(),
         created_at_secs: 1_700_000_000,
+        completed: false,
         files: vec![FileCheckpoint {
             rel_path: "Videos/clip.mkv".into(),
             size_bytes: 20_000_000,

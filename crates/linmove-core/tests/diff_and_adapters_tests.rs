@@ -1133,3 +1133,213 @@ firefox            131.0.3-1        5134   latest/stable  mozilla✓    -
         }]
     );
 }
+
+#[test]
+fn hardware_advisor_sets_allowlisted_action_token_and_passes_system_ops_validation() {
+    let gpus = vec![GpuInfo {
+        vendor: GpuVendor::Nvidia,
+        model: "RTX 4070".into(),
+        active_driver: Some("nouveau".into()),
+    }];
+
+    for (distro, expected_token) in [
+        (DistroFamily::DebianApt, Some("ubuntu-drivers")),
+        (DistroFamily::FedoraDnf, Some("fedora-nvidia-akmod")),
+        (DistroFamily::ArchPacman, Some("arch-nvidia-dkms")),
+        (DistroFamily::Generic, None),
+    ] {
+        let recs = advise_gpu_drivers(&gpus, distro, true);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].action_token.as_deref(), expected_token);
+        assert!(!recs[0].install_hint.is_empty());
+
+        if let Some(token) = recs[0].action_token.clone() {
+            let mut ops = SystemOpsPlan::empty("sess-gpu-token".into());
+            ops.distro_family = distro;
+            ops.target_username = "alice".into();
+            ops.install_gpu_driver = Some(token);
+            linmove_core::privileged::validate_system_ops_plan(&ops).unwrap();
+        }
+    }
+}
+
+#[test]
+fn expand_transfer_items_handles_de_toggle_flatpaks_overrides_and_appimages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+
+    // Create directory tree on sender
+    fs::create_dir_all(home.join("Documents")).unwrap();
+    fs::write(home.join("Documents/notes.txt"), b"hello").unwrap();
+    fs::create_dir_all(home.join(".config/gtk-3.0")).unwrap();
+    fs::write(home.join(".config/kdeglobals"), b"[General]\n").unwrap();
+    fs::write(home.join(".config/kwinrc"), b"[Windows]\n").unwrap();
+    fs::create_dir_all(home.join(".local/share/fonts")).unwrap();
+    fs::write(home.join(".local/share/fonts/test.ttf"), b"font").unwrap();
+
+    // Flatpak user data & overrides
+    fs::create_dir_all(home.join(".var/app/org.mozilla.firefox/config")).unwrap();
+    fs::write(
+        home.join(".var/app/org.mozilla.firefox/config/prefs.js"),
+        b"pref",
+    )
+    .unwrap();
+    fs::create_dir_all(home.join(".var/app/com.valvesoftware.Steam/data")).unwrap();
+    fs::write(
+        home.join(".var/app/com.valvesoftware.Steam/data/big.bin"),
+        b"big",
+    )
+    .unwrap();
+    fs::create_dir_all(home.join(".local/share/flatpak/overrides")).unwrap();
+    fs::write(
+        home.join(".local/share/flatpak/overrides/global"),
+        b"[Context]\n",
+    )
+    .unwrap();
+
+    // AppImages under Applications (one selected, one deselected) + external AppImage + desktop entry
+    fs::create_dir_all(home.join("Applications")).unwrap();
+    fs::write(home.join("Applications/Keep.AppImage"), b"keep-bin").unwrap();
+    fs::write(home.join("Applications/Drop.AppImage"), b"drop-bin").unwrap();
+    fs::write(home.join("Applications/readme.txt"), b"keep-txt").unwrap();
+    fs::create_dir_all(home.join("opt")).unwrap();
+    fs::write(home.join("opt/Standalone.AppImage"), b"standalone").unwrap();
+    fs::create_dir_all(home.join(".local/share/applications")).unwrap();
+    fs::write(
+        home.join(".local/share/applications/keep.desktop"),
+        b"[Desktop Entry]\n",
+    )
+    .unwrap();
+
+    let mut plan = MigrationPlan::empty("sess-expand".into());
+    plan.items = vec![
+        TransferItem {
+            rel_path: "Documents".into(),
+            size_bytes: 5,
+            is_dir: true,
+            category: "files".into(),
+        },
+        TransferItem {
+            rel_path: "Applications".into(),
+            size_bytes: 16,
+            is_dir: true,
+            category: "files".into(),
+        },
+        TransferItem {
+            rel_path: ".config/kdeglobals".into(),
+            size_bytes: 10,
+            is_dir: false,
+            category: "configs".into(),
+        },
+        TransferItem {
+            rel_path: ".config/kwinrc".into(),
+            size_bytes: 10,
+            is_dir: false,
+            category: "configs".into(),
+        },
+        TransferItem {
+            rel_path: ".local/share/fonts".into(),
+            size_bytes: 4,
+            is_dir: true,
+            category: "configs".into(),
+        },
+    ];
+    plan.de_transfer = DeTransferPlan {
+        enabled_by_default: false,
+        compatible: true,
+        reason: "disabled by user".into(),
+        items: vec![],
+        apply_on_next_login: false,
+    };
+    plan.flatpaks = vec![FlatpakApp {
+        id: "org.mozilla.firefox".into(),
+        scope: FlatpakScope::User,
+        data_bytes: 4,
+    }];
+    plan.heavy_flatpaks = vec![FlatpakApp {
+        id: "com.valvesoftware.Steam".into(),
+        scope: FlatpakScope::User,
+        data_bytes: 10_000_000_000,
+    }];
+    plan.appimages = vec![
+        AppImageInfo {
+            name: "Keep".into(),
+            path: "Applications/Keep.AppImage".into(),
+            desktop_entry: Some(".local/share/applications/keep.desktop".into()),
+            size_bytes: 8,
+        },
+        AppImageInfo {
+            name: "Standalone".into(),
+            path: home
+                .join("opt/Standalone.AppImage")
+                .to_string_lossy()
+                .into_owned(),
+            desktop_entry: None,
+            size_bytes: 10,
+        },
+    ];
+
+    let expanded = expand_transfer_items(&plan, home);
+    let rels: Vec<&str> = expanded.iter().map(|i| i.rel_path.as_str()).collect();
+
+    // DE-only items dropped when !enabled_by_default; generic fonts & Documents preserved
+    assert!(!rels.contains(&".config/kdeglobals"));
+    assert!(!rels.contains(&".config/kwinrc"));
+    assert!(rels.contains(&"Documents"));
+    assert!(rels.contains(&".local/share/fonts"));
+
+    // Selected Flatpak data + overrides added; unselected heavy_flatpaks NOT added
+    assert!(rels.contains(&".var/app/org.mozilla.firefox"));
+    assert!(!rels.contains(&".var/app/com.valvesoftware.Steam"));
+    assert!(rels.contains(&".local/share/flatpak/overrides"));
+
+    // Selected AppImages + desktop entry included; deselected Drop.AppImage excluded
+    assert!(rels.contains(&"Applications/Keep.AppImage"));
+    assert!(rels.contains(&"Applications/readme.txt"));
+    assert!(!rels.contains(&"Applications/Drop.AppImage"));
+    assert!(!rels.contains(&"Applications"));
+    assert!(rels.contains(&"opt/Standalone.AppImage"));
+    assert!(rels.contains(&".local/share/applications/keep.desktop"));
+}
+
+#[test]
+fn flatpak_rejects_flag_injection_and_inserts_double_dash_separator() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stdout = "\
+Name\tApplication ID\tBranch
+Bad1\t--installation=foo\tstable
+Bad2\t-v.bar\tstable
+Good\torg.mozilla.firefox\tstable
+";
+    let parsed = parse_flatpak_list(stdout, FlatpakScope::User, tmp.path());
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].id, "org.mozilla.firefox");
+
+    let cmds = flatpak_install_commands(
+        &[
+            FlatpakApp {
+                id: "--installation=foo".into(),
+                scope: FlatpakScope::User,
+                data_bytes: 0,
+            },
+            FlatpakApp {
+                id: "-v.bar".into(),
+                scope: FlatpakScope::User,
+                data_bytes: 0,
+            },
+            FlatpakApp {
+                id: "org.mozilla.firefox".into(),
+                scope: FlatpakScope::User,
+                data_bytes: 100,
+            },
+        ],
+        false,
+    );
+    assert_eq!(cmds.len(), 1);
+    let dash_pos = cmds[0].iter().position(|a| a == "--").unwrap();
+    let id_pos = cmds[0]
+        .iter()
+        .position(|a| a == "org.mozilla.firefox")
+        .unwrap();
+    assert!(dash_pos < id_pos);
+}

@@ -57,6 +57,8 @@ pub enum WireFrame {
         peer_hostname: String,
         role: Role,
         protocol_version: u32,
+        total_files: u64,
+        total_bytes: u64,
     },
     FileMeta {
         file_index: u32,
@@ -100,6 +102,8 @@ struct HelloBody<'a> {
     peer_hostname: &'a str,
     role: Role,
     protocol_version: u32,
+    total_files: u64,
+    total_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,6 +112,10 @@ struct HelloOwned {
     peer_hostname: String,
     role: Role,
     protocol_version: u32,
+    #[serde(default)]
+    total_files: u64,
+    #[serde(default)]
+    total_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -207,12 +215,16 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &WireFrame) ->
             peer_hostname,
             role,
             protocol_version,
+            total_files,
+            total_bytes,
         } => {
             let body = serde_json::to_vec(&HelloBody {
                 session_id,
                 peer_hostname,
                 role: *role,
                 protocol_version: *protocol_version,
+                total_files: *total_files,
+                total_bytes: *total_bytes,
             })
             .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
             out.extend_from_slice(&body);
@@ -352,6 +364,8 @@ pub(crate) fn decode_frame_payload(buf: &[u8]) -> io::Result<WireFrame> {
                 peer_hostname: parsed.peer_hostname,
                 role: parsed.role,
                 protocol_version: parsed.protocol_version,
+                total_files: parsed.total_files,
+                total_bytes: parsed.total_bytes,
             })
         }
         TAG_FILE_META => {

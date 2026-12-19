@@ -226,29 +226,34 @@ pub fn advise_gpu_drivers(
             "NVIDIA {} detected without active proprietary NVIDIA driver (current driver: {current_driver})",
             gpu.model
         );
-        let install_hint = match distro {
-            DistroFamily::DebianApt => {
+        let (install_hint, action_token) = match distro {
+            DistroFamily::DebianApt => (
                 "Run `sudo ubuntu-drivers install` (or install the recommended nvidia-driver package) and reboot."
-                    .to_string()
-            }
-            DistroFamily::FedoraDnf => {
+                    .to_string(),
+                Some("ubuntu-drivers".to_string()),
+            ),
+            DistroFamily::FedoraDnf => (
                 "Enable RPM Fusion nonfree and run `sudo dnf install akmod-nvidia xorg-x11-drv-nvidia-cuda`, then wait for kmod build and reboot."
-                    .to_string()
-            }
-            DistroFamily::ArchPacman => {
+                    .to_string(),
+                Some("fedora-nvidia-akmod".to_string()),
+            ),
+            DistroFamily::ArchPacman => (
                 "Run `sudo pacman -S nvidia-dkms nvidia-utils` (or `sudo pacman -S nvidia nvidia-utils` for the standard kernel) and reboot."
-                    .to_string()
-            }
-            DistroFamily::Generic => {
+                    .to_string(),
+                Some("arch-nvidia-dkms".to_string()),
+            ),
+            DistroFamily::Generic => (
                 "Install the proprietary NVIDIA driver package for your distribution and reboot."
-                    .to_string()
-            }
+                    .to_string(),
+                None,
+            ),
         };
 
         recs.push(HardwareRecommendation {
             gpu: gpu.clone(),
             driver_summary,
             install_hint,
+            action_token,
             secure_boot_warning: secure_boot,
             requires_admin: true,
         });

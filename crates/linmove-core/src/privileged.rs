@@ -608,7 +608,7 @@ pub fn render_apply_script(
     s.push_str("set -euo pipefail\n");
     s.push_str("export PATH=/usr/sbin:/usr/bin:/sbin:/bin\n");
     s.push_str("export LC_ALL=C LANG=C\n");
-    s.push_str("umask 077\n\n");
+    s.push_str("umask 022\n\n");
     s.push_str("if [ \"$(id -u)\" -ne 0 ]; then\n");
     s.push_str(
         "  echo \"LinMove: please run this script as root, e.g.: sudo bash \\\"$0\\\"\" >&2\n",
@@ -653,8 +653,8 @@ pub fn render_apply_script(
          ensure_no_symlink_dir /var/backups/linmove 0700\n\
          ensure_no_symlink_dir \"$BACKUP_DIR\" 0700\n\
          ensure_no_symlink_dir \"$BACKUP_DIR/etc\" 0700\n\
-         ensure_no_symlink_dir /var/lib/linmove 0755\n\
-         ensure_no_symlink_dir \"$JOURNAL_DIR\" 0755\n\n\
+         ensure_no_symlink_dir /var/lib/linmove 0700\n\
+         ensure_no_symlink_dir \"$JOURNAL_DIR\" 0700\n\n\
          FILE_RECORDS_JSON=()\n\
          INSTALLED_PKGS_JSON=()\n\
          INSTALLED_SNAPS_JSON=()\n\
@@ -745,9 +745,9 @@ pub fn render_apply_script(
            local now_secs\n\
            now_secs=$(date +%s)\n\
            local tmp_journal\n\
-           tmp_journal=$(mktemp \"${JOURNAL_PATH}.tmp.XXXXXX\")\n\
-           chmod 0644 \"$tmp_journal\"\n\
-           cat > \"$tmp_journal\" <<EOF\n\
+           tmp_journal=$(umask 077; mktemp \"${JOURNAL_PATH}.tmp.XXXXXX\")\n\
+           chmod 0600 \"$tmp_journal\"\n\
+           (umask 077; cat > \"$tmp_journal\" <<EOF\n\
          {\n\
            \"session_id\": \"${SESSION_ID}\",\n\
            \"created_at_secs\": ${now_secs},\n\
@@ -764,6 +764,8 @@ pub fn render_apply_script(
            \"rolled_back\": false\n\
          }\n\
          EOF\n\
+           )\n\
+           chmod 0600 \"$tmp_journal\"\n\
            mv -f \"$tmp_journal\" \"$JOURNAL_PATH\"\n\
          }\n\
          trap write_journal EXIT\n\n\
@@ -781,7 +783,7 @@ pub fn render_apply_script(
            if [ -f \"$target\" ]; then\n\
              local bpath=\"${BACKUP_DIR}/${rel}\"\n\
              ensure_no_symlink_dir \"$(dirname \"$bpath\")\" 0700\n\
-             cp -p \"$target\" \"$bpath\"\n\
+             (umask 077; cp -p \"$target\" \"$bpath\")\n\
              chmod 0600 \"$bpath\"\n\
              local mode_oct\n\
              mode_oct=$(stat -c '%a' \"$target\")\n\
@@ -1088,7 +1090,7 @@ fn render_gpu_section(s: &mut String, action: GpuDriverAction) {
              [ ! -L \"$f\" ] && [ -f \"$f\" ] || continue\n\
              base=$(basename \"$f\")\n\
              MODPROBE_PRE_FILES+=(\"$base\")\n\
-             cp -p \"$f\" \"$BACKUP_DIR/etc/modprobe.d/$base\"\n\
+             (umask 077; cp -p \"$f\" \"$BACKUP_DIR/etc/modprobe.d/$base\")\n\
              chmod 0600 \"$BACKUP_DIR/etc/modprobe.d/$base\"\n\
              mode_oct=$(stat -c '%a' \"$f\")\n\
              mode_dec=$((8#${{mode_oct}}))\n\
@@ -1108,7 +1110,7 @@ fn render_gpu_section(s: &mut String, action: GpuDriverAction) {
                  POST_NV=$(dpkg-query -W -f='${db:Status-Abbrev}\\t${Package}\\t${binary:Package}\\n' 'nvidia*' 'libnvidia*' 'xserver-xorg-video-nvidia*' 2>/dev/null | awk -F'\\t' '$1 ~ /^[ih]i ?$/ { pkg = ($3 ~ /:i386$/) ? $3 : $2; print pkg }' | sort -u || true)\n\
                  while IFS= read -r pkg; do\n\
                    [ -n \"$pkg\" ] || continue\n\
-                   if ! printf '%s\\n' \"$PRE_NV\" | grep -Fxq -- \"$pkg\"; then\n\
+                   if ! grep -Fxq -- \"$pkg\" <<< \"$PRE_NV\"; then\n\
                      GPU_PKGS_JSON+=(\"$(json_str \"$pkg\")\")\n\
                    fi\n\
                  done <<< \"$POST_NV\"\n",

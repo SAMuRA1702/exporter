@@ -3,16 +3,18 @@
 //! dispatch, and `0700` AppImage TTY recovery script generation.
 
 use std::collections::HashSet;
-use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag};
-use nix::sys::stat::{fstatat, mkdirat, Mode, SFlag};
+use nix::fcntl::{openat, renameat, AtFlags, OFlag};
+use nix::sys::stat::{fchmod, fstatat, mkdirat, Mode, SFlag};
 use nix::unistd::{unlinkat, UnlinkatFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -20,13 +22,15 @@ use thiserror::Error;
 use crate::model::{BackupRecord, TransactionJournal};
 use crate::offline::{
     ensure_private_subdir_nofollow, nix_err_to_io, open_subdir_nofollow, os_bytes_to_cstr,
-    read_regular_file_bounded, read_regular_file_bounded_with_mode, to_cstr, validate_flatpak_id,
-    write_file_atomic_in_dir_fd, write_private_json_atomic,
+    read_regular_file_bounded, to_cstr, validate_flatpak_id, write_file_atomic_in_dir_fd,
+    write_private_json_atomic,
 };
 use crate::privileged::{
     validate_session_id, ValidationError, SYSTEM_BACKUPS_DIR, SYSTEM_TRANSACTIONS_DIR,
 };
 use crate::safety::{validate_target_path, SafetyError};
+
+static ROLLBACK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Canonical path to the packaged root-owned Polkit helper binary.
 pub const LINMOVE_HELPER_PATH: &str = "/usr/libexec/linmove-helper";
@@ -42,9 +46,6 @@ pub const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum accepted byte size for a single GNOME `dconf` snapshot file during rollback.
 pub const MAX_DCONF_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
-
-/// Maximum accepted size for a backup file restored in memory via atomic temp write.
-pub const MAX_BACKUP_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Compact session rollback summary returned by [`list_transactions`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,36 +445,46 @@ where
                     }
                 })?;
 
-                let (backup_bytes, backup_mode) = match read_regular_file_bounded_with_mode(
+                let backup_leaf_cstr =
+                    to_cstr(&backup_leaf).map_err(|source| RollbackError::Io {
+                        path: backup_full.clone(),
+                        source,
+                    })?;
+                let backup_fd = openat(
                     &backup_dir,
-                    &backup_leaf,
-                    &backup_full,
-                    MAX_BACKUP_FILE_BYTES,
-                ) {
-                    Ok(res) => res,
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
-                        return Err(RollbackError::MissingBackup {
-                            target_path: display,
-                            backup_path: backup_display,
-                        });
+                    backup_leaf_cstr.as_c_str(),
+                    OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|err| {
+                    if err == Errno::ENOENT {
+                        RollbackError::MissingBackup {
+                            target_path: display.clone(),
+                            backup_path: backup_display.clone(),
+                        }
+                    } else if err == Errno::ELOOP {
+                        RollbackError::NonRegularFile {
+                            path: backup_display.clone(),
+                        }
+                    } else {
+                        RollbackError::Io {
+                            path: backup_full.clone(),
+                            source: nix_err_to_io(err),
+                        }
                     }
-                    Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                        return Err(RollbackError::NonRegularFile {
-                            path: backup_display,
-                        });
-                    }
-                    Err(err) if err.kind() == ErrorKind::InvalidInput => {
-                        return Err(RollbackError::NonRegularFile {
-                            path: backup_display,
-                        });
-                    }
-                    Err(source) => {
-                        return Err(RollbackError::Io {
-                            path: backup_full,
-                            source,
-                        });
-                    }
-                };
+                })?;
+
+                let mut backup_file = File::from(backup_fd);
+                let backup_meta = backup_file.metadata().map_err(|source| RollbackError::Io {
+                    path: backup_full.clone(),
+                    source,
+                })?;
+                if !backup_meta.file_type().is_file() {
+                    return Err(RollbackError::NonRegularFile {
+                        path: backup_display,
+                    });
+                }
+                let backup_mode = backup_meta.permissions().mode() & 0o777;
 
                 if dry_run {
                     report.restored_files.push(display);
@@ -482,25 +493,14 @@ where
 
                 let (target_dir_path, target_dir_fd) =
                     ensure_home_subdir_nofollow(&canonical_home, &target_parent_rel)?;
-                write_file_atomic_in_dir_fd(
+                stream_restore_file_in_dir_fd(
+                    &mut backup_file,
                     &target_dir_fd,
                     &target_dir_path,
                     &target_leaf,
-                    &backup_bytes,
                     backup_mode,
-                )
-                .map_err(|err| {
-                    if err.kind() == ErrorKind::PermissionDenied {
-                        RollbackError::NonRegularFile {
-                            path: display.clone(),
-                        }
-                    } else {
-                        RollbackError::Io {
-                            path: target_dir_path.join(&target_leaf),
-                            source: err,
-                        }
-                    }
-                })?;
+                    &display,
+                )?;
                 report.restored_files.push(display);
             }
         }
@@ -685,6 +685,13 @@ pub fn write_appimage_rollback_script(
          fi\n\n\
          SYS_RC=0\n\
          if [ -f \"$SYS_JOURNAL\" ]; then\n\
+           if [ ! -x \"$HELPER\" ]; then\n\
+             if command -v linmove-helper >/dev/null 2>&1; then\n\
+               HELPER=$(command -v linmove-helper)\n\
+             elif [ -x \"$(dirname \"$APPIMAGE\")/linmove-helper\" ]; then\n\
+               HELPER=\"$(dirname \"$APPIMAGE\")/linmove-helper\"\n\
+             fi\n\
+           fi\n\
            if [ -x \"$HELPER\" ]; then\n\
              echo \"LinMove: rolling back system layer via sudo $HELPER --rollback {session_id}...\"\n\
              sudo \"$HELPER\" --rollback {session_id} || SYS_RC=$?\n\
@@ -723,6 +730,109 @@ pub fn write_appimage_rollback_script(
     )?;
 
     Ok(home_dir.join(APPIMAGE_ROLLBACK_SCRIPT_FILENAME))
+}
+
+fn stream_restore_file_in_dir_fd(
+    backup_file: &mut File,
+    target_dir_fd: &Dir,
+    target_dir_path: &Path,
+    target_leaf: &str,
+    mode: u32,
+    display: &str,
+) -> Result<(), RollbackError> {
+    let target_full = target_dir_path.join(target_leaf);
+    let leaf_cstr = to_cstr(target_leaf).map_err(|source| RollbackError::Io {
+        path: target_full.clone(),
+        source,
+    })?;
+
+    match fstatat(
+        target_dir_fd,
+        leaf_cstr.as_c_str(),
+        AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) {
+        Ok(st) => {
+            let ftype = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+            if ftype != SFlag::S_IFREG {
+                return Err(RollbackError::NonRegularFile {
+                    path: display.to_string(),
+                });
+            }
+        }
+        Err(Errno::ENOENT) => {}
+        Err(err) => {
+            return Err(RollbackError::Io {
+                path: target_full,
+                source: nix_err_to_io(err),
+            });
+        }
+    }
+
+    let seq = ROLLBACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{target_leaf}.linmove-tmp-{}-{seq}", std::process::id());
+    let tmp_cstr = to_cstr(&tmp_name).map_err(|source| RollbackError::Io {
+        path: target_full.clone(),
+        source,
+    })?;
+    let clean_mode = Mode::from_bits_truncate(mode & 0o777);
+
+    let tmp_fd = nix::fcntl::openat(
+        target_dir_fd,
+        tmp_cstr.as_c_str(),
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        clean_mode,
+    )
+    .map_err(|err| RollbackError::Io {
+        path: target_dir_path.join(&tmp_name),
+        source: nix_err_to_io(err),
+    })?;
+
+    let mut tmp_file = File::from(tmp_fd);
+    let copy_res = (|| -> io::Result<()> {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = backup_file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            tmp_file.write_all(&buf[..n])?;
+        }
+        fchmod(&tmp_file, clean_mode).map_err(nix_err_to_io)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(source) = copy_res {
+        let _ = unlinkat(
+            target_dir_fd,
+            tmp_cstr.as_c_str(),
+            UnlinkatFlags::NoRemoveDir,
+        );
+        return Err(RollbackError::Io {
+            path: target_full,
+            source,
+        });
+    }
+
+    if let Err(err) = renameat(
+        target_dir_fd,
+        tmp_cstr.as_c_str(),
+        target_dir_fd,
+        leaf_cstr.as_c_str(),
+    ) {
+        let _ = unlinkat(
+            target_dir_fd,
+            tmp_cstr.as_c_str(),
+            UnlinkatFlags::NoRemoveDir,
+        );
+        return Err(RollbackError::Io {
+            path: target_full,
+            source: nix_err_to_io(err),
+        });
+    }
+
+    Ok(())
 }
 
 fn validate_and_canonicalize_home(raw_home: &str) -> Result<PathBuf, RollbackError> {

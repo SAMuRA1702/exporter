@@ -95,17 +95,7 @@ fn extract_flatpak_app_id(line: &str) -> Option<String> {
 }
 
 fn looks_like_flatpak_id(token: &str) -> bool {
-    if token.is_empty() || token.contains('/') || token.contains(char::is_whitespace) {
-        return false;
-    }
-    let parts: Vec<&str> = token.split('.').collect();
-    parts.len() >= 2
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        })
+    crate::offline::is_valid_flatpak_id(token)
 }
 
 fn measure_flatpak_data_dir(dir: &Path) -> u64 {
@@ -225,13 +215,15 @@ pub fn find_flatpak_overrides(home: &Path) -> Vec<String> {
 }
 
 /// Builds non-interactive `flatpak install` commands and an optional `flatpak update`
-/// GPU runtime sync command for Receiver application setup.
+/// GPU runtime sync command for Receiver application setup, rejecting invalid/flag-like IDs
+/// and inserting `--` before the application ID.
 pub fn flatpak_install_commands(
     apps: &[FlatpakApp],
     include_gpu_runtime_update: bool,
 ) -> Vec<Vec<String>> {
     let mut cmds: Vec<Vec<String>> = apps
         .iter()
+        .filter(|app| crate::offline::is_valid_flatpak_id(&app.id))
         .map(|app| {
             let scope_flag = match app.scope {
                 FlatpakScope::User => "--user",
@@ -244,12 +236,13 @@ pub fn flatpak_install_commands(
                 "--noninteractive".to_string(),
                 scope_flag.to_string(),
                 "flathub".to_string(),
+                "--".to_string(),
                 app.id.clone(),
             ]
         })
         .collect();
 
-    if include_gpu_runtime_update && !apps.is_empty() {
+    if include_gpu_runtime_update && !cmds.is_empty() {
         cmds.push(vec![
             "flatpak".to_string(),
             "update".to_string(),

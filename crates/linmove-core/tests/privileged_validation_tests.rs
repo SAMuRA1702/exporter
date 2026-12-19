@@ -489,7 +489,15 @@ fn regression_render_apply_script_hardens_env_checks_symlinks_duplicate_session_
     let deb_script = render_apply_script(&deb_plan, "sess-harden").unwrap();
     assert!(deb_script.contains("export PATH=/usr/sbin:/usr/bin:/sbin:/bin"));
     assert!(deb_script.contains("export LC_ALL=C LANG=C"));
-    assert!(deb_script.contains("umask 077"));
+    assert!(deb_script.contains("umask 022"));
+    assert!(deb_script.contains("ensure_no_symlink_dir /var/lib/linmove 0700"));
+    assert!(deb_script.contains("ensure_no_symlink_dir \"$JOURNAL_DIR\" 0700"));
+    assert!(deb_script.contains("ensure_no_symlink_dir /var/backups/linmove 0700"));
+    assert!(deb_script.contains("ensure_no_symlink_dir \"$BACKUP_DIR\" 0700"));
+    assert!(deb_script.contains("chmod 0600 \"$tmp_journal\""));
+    assert!(deb_script.contains("(umask 077;"));
+    assert!(deb_script.contains("grep -Fxq -- \"$pkg\" <<< \"$PRE_NV\""));
+    assert!(!deb_script.contains("printf '%s\\n' \"$PRE_NV\" | grep"));
     assert!(deb_script.contains("ensure_no_symlink_dir"));
     assert!(deb_script.contains("[ -f \"$target\" ]"));
     assert!(deb_script.contains("if [ -e \"$JOURNAL_PATH\" ] || [ -L \"$JOURNAL_PATH\" ] || [ -e \"$BACKUP_DIR\" ] || [ -L \"$BACKUP_DIR\" ]; then"));

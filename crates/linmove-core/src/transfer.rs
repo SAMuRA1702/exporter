@@ -227,6 +227,56 @@ pub fn load_session_checkpoint(
     }
 }
 
+/// Scans `<state_dir>/sessions/*.json` (skipping `*.resume.json` and completed sessions)
+/// and returns incomplete session IDs sorted newest-first by `created_at_secs`.
+pub fn list_incomplete_sessions(state_dir: &Path) -> Vec<String> {
+    let sessions_dir = state_dir.join("sessions");
+    let Ok(read_dir) = fs::read_dir(&sessions_dir) else {
+        return Vec::new();
+    };
+
+    let mut incomplete: Vec<(i64, String)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || name.ends_with(".resume.json") {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if crate::privileged::validate_session_id(stem).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(cp) = serde_json::from_slice::<SessionCheckpoint>(&bytes) else {
+            continue;
+        };
+        if cp.session_id != stem || cp.completed {
+            continue;
+        }
+        let tx_journal = state_dir.join("transactions").join(format!("{stem}.json"));
+        if tx_journal.exists() {
+            continue;
+        }
+        incomplete.push((cp.created_at_secs, cp.session_id));
+    }
+
+    incomplete.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    incomplete.into_iter().map(|(_, id)| id).collect()
+}
+
 fn load_resume_sidecar(path: &Path) -> Result<ResumeSidecar, TransferError> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -1069,6 +1119,7 @@ where
             session_id: config.session_id.clone(),
             peer_hostname: String::new(),
             created_at_secs: now_unix_secs(),
+            completed: false,
             files: Vec::new(),
         });
     let cp_index = build_index_map(&checkpoint);
@@ -1129,6 +1180,8 @@ where
         peer_hostname: config.local_hostname.clone(),
         role: Role::Sender,
         protocol_version: PROTOCOL_VERSION,
+        total_files,
+        total_bytes,
     })
     .await?;
 
@@ -1138,6 +1191,7 @@ where
             peer_hostname,
             role: Role::Receiver,
             protocol_version: PROTOCOL_VERSION,
+            ..
         } => {
             if session_id != config.session_id {
                 return Err(TransferError::SessionMismatch {
@@ -1398,7 +1452,11 @@ where
     .await?;
 
     match ch.read_next_data_frame().await? {
-        WireFrame::Done { .. } => {}
+        WireFrame::Done { .. } => {
+            state.checkpoint.completed = true;
+            state.dirty_files += 1;
+            state.maybe_flush(true)?;
+        }
         other => {
             return Err(TransferError::Protocol(format!(
                 "expected Receiver Done confirmation, got {other:?}"
@@ -1802,6 +1860,7 @@ where
             session_id: config.session_id.clone(),
             peer_hostname: String::new(),
             created_at_secs: now_unix_secs(),
+            completed: false,
             files: Vec::new(),
         });
     let sidecar = load_resume_sidecar(&sidecar_path)?;
@@ -1849,12 +1908,14 @@ where
     }
     ch.wait_until_unpaused().await?;
 
-    match ch.read_next_data_frame().await? {
+    let (declared_total_files, declared_total_bytes) = match ch.read_next_data_frame().await? {
         WireFrame::Hello {
             session_id,
             peer_hostname,
             role: Role::Sender,
             protocol_version: PROTOCOL_VERSION,
+            total_files,
+            total_bytes,
         } => {
             if session_id != config.session_id {
                 ch.send_error("session_mismatch", "session ID mismatch")
@@ -1865,6 +1926,7 @@ where
                 });
             }
             state.checkpoint.peer_hostname = peer_hostname;
+            (total_files, total_bytes)
         }
         other => {
             ch.send_error("protocol_error", "expected Sender Hello")
@@ -1873,24 +1935,27 @@ where
                 "expected Sender Hello, got {other:?}"
             )));
         }
-    }
+    };
 
     ch.send_frame(&WireFrame::Hello {
         session_id: config.session_id.clone(),
         peer_hostname: config.local_hostname.clone(),
         role: Role::Receiver,
         protocol_version: PROTOCOL_VERSION,
+        total_files: 0,
+        total_bytes: 0,
     })
     .await?;
 
     let start = Instant::now();
     let mut files_transferred = 0u64;
     let mut files_skipped_resumed = 0u64;
-    let mut bytes_total = 0u64;
+    let mut observed_bytes = 0u64;
     let mut bytes_done_overall = 0u64;
     let mut bytes_transferred = 0u64;
     let mut chunks_received = 0u64;
     let mut discarded_stale_checkpoints = 0u64;
+    let mut pending_dir_metadata: Vec<(PathBuf, u32, i64, u32)> = Vec::new();
 
     loop {
         let frame = ch.read_next_data_frame().await?;
@@ -1903,6 +1968,9 @@ where
                     state.maybe_flush(true)?;
                 }
                 ch.wait_until_unpaused().await?;
+                apply_pending_dir_metadata_deepest_first(&mut pending_dir_metadata)?;
+                state.checkpoint.completed = true;
+                state.dirty_entries += 1;
                 state.maybe_flush(true)?;
                 ch.send_frame(&WireFrame::Done {
                     files_done,
@@ -1914,7 +1982,9 @@ where
                     files_transferred,
                     files_skipped_resumed,
                     files_excluded: 0,
-                    bytes_total,
+                    bytes_total: declared_total_bytes
+                        .max(observed_bytes)
+                        .max(bytes_done_overall),
                     bytes_transferred,
                     chunks_sent_or_received: chunks_received,
                     discarded_stale_checkpoints,
@@ -1972,9 +2042,18 @@ where
 
                         if already_done {
                             files_skipped_resumed += 1;
+                            let _ = fs::set_permissions(
+                                &target_path,
+                                fs::Permissions::from_mode((mode & 0o777) | 0o700),
+                            );
                         } else {
                             match fs::symlink_metadata(&target_path) {
-                                Ok(m) if m.file_type().is_dir() => {}
+                                Ok(m) if m.file_type().is_dir() => {
+                                    fs::set_permissions(
+                                        &target_path,
+                                        fs::Permissions::from_mode((mode & 0o777) | 0o700),
+                                    )?;
+                                }
                                 Ok(_) => {
                                     let msg = format!(
                                         "cannot replace non-directory `{}` with directory",
@@ -1987,7 +2066,7 @@ where
                                     fs::create_dir_all(&target_path)?;
                                     fs::set_permissions(
                                         &target_path,
-                                        fs::Permissions::from_mode(mode & 0o777),
+                                        fs::Permissions::from_mode((mode & 0o777) | 0o700),
                                     )?;
                                     state.record_backup(BackupRecord {
                                         target_path: target_path.to_string_lossy().into_owned(),
@@ -2013,6 +2092,12 @@ where
                             state.dirty_entries += 1;
                             state.maybe_flush(false)?;
                         }
+                        pending_dir_metadata.push((
+                            target_path.clone(),
+                            mode & 0o777,
+                            mtime_secs,
+                            mtime_nanos,
+                        ));
 
                         if ch.is_pause_pending() {
                             state.maybe_flush(true)?;
@@ -2025,11 +2110,14 @@ where
                             discarded_stale_checkpoint: false,
                         })
                         .await?;
+                        let done_files = files_transferred + files_skipped_resumed;
                         on_progress(TransferProgress {
                             bytes_done: bytes_done_overall,
-                            total_bytes: bytes_total,
-                            files_done: files_transferred + files_skipped_resumed,
-                            total_files: files_transferred + files_skipped_resumed,
+                            total_bytes: declared_total_bytes
+                                .max(observed_bytes)
+                                .max(bytes_done_overall),
+                            files_done: done_files,
+                            total_files: declared_total_files.max(done_files),
                             speed_bps: compute_speed_bps(start, bytes_transferred),
                             current_path: rel_path,
                         });
@@ -2114,11 +2202,14 @@ where
                             discarded_stale_checkpoint: false,
                         })
                         .await?;
+                        let done_files = files_transferred + files_skipped_resumed;
                         on_progress(TransferProgress {
                             bytes_done: bytes_done_overall,
-                            total_bytes: bytes_total,
-                            files_done: files_transferred + files_skipped_resumed,
-                            total_files: files_transferred + files_skipped_resumed,
+                            total_bytes: declared_total_bytes
+                                .max(observed_bytes)
+                                .max(bytes_done_overall),
+                            files_done: done_files,
+                            total_files: declared_total_files.max(done_files),
                             speed_bps: compute_speed_bps(start, bytes_transferred),
                             current_path: rel_path,
                         });
@@ -2150,7 +2241,7 @@ where
                         };
                         let expected_hex = blake3_hex(&expected_blake3);
                         let part_path = part_file_path(&target_path);
-                        bytes_total = bytes_total.saturating_add(size_bytes);
+                        observed_bytes = observed_bytes.saturating_add(size_bytes);
 
                         let resume_check = {
                             let ck_clone = state.checkpoint.clone();
@@ -2205,11 +2296,14 @@ where
                                 discarded_stale_checkpoint: false,
                             })
                             .await?;
+                            let done_files = files_transferred + files_skipped_resumed;
                             on_progress(TransferProgress {
                                 bytes_done: bytes_done_overall,
-                                total_bytes: bytes_total,
-                                files_done: files_transferred + files_skipped_resumed,
-                                total_files: files_transferred + files_skipped_resumed,
+                                total_bytes: declared_total_bytes
+                                    .max(observed_bytes)
+                                    .max(bytes_done_overall),
+                                files_done: done_files,
+                                total_files: declared_total_files.max(done_files),
                                 speed_bps: compute_speed_bps(start, bytes_transferred),
                                 current_path: rel_path,
                             });
@@ -2286,11 +2380,14 @@ where
                                 discarded_stale_checkpoint: resume_check.discarded_stale,
                             })
                             .await?;
+                            let done_files = files_transferred + files_skipped_resumed;
                             on_progress(TransferProgress {
                                 bytes_done: bytes_done_overall,
-                                total_bytes: bytes_total,
-                                files_done: files_transferred + files_skipped_resumed,
-                                total_files: files_transferred + files_skipped_resumed,
+                                total_bytes: declared_total_bytes
+                                    .max(observed_bytes)
+                                    .max(bytes_done_overall),
+                                files_done: done_files,
+                                total_files: declared_total_files.max(done_files),
                                 speed_bps: compute_speed_bps(start, bytes_transferred),
                                 current_path: rel_path,
                             });
@@ -2485,11 +2582,14 @@ where
                             })
                             .await?;
 
+                            let done_files = files_transferred + files_skipped_resumed;
                             on_progress(TransferProgress {
                                 bytes_done: bytes_done_overall,
-                                total_bytes: bytes_total,
-                                files_done: files_transferred + files_skipped_resumed,
-                                total_files: files_transferred + files_skipped_resumed,
+                                total_bytes: declared_total_bytes
+                                    .max(observed_bytes)
+                                    .max(bytes_done_overall),
+                                files_done: done_files,
+                                total_files: declared_total_files.max(done_files),
                                 speed_bps: compute_speed_bps(start, bytes_transferred),
                                 current_path: rel_path.clone(),
                             });
@@ -2504,4 +2604,20 @@ where
             }
         }
     }
+}
+
+fn apply_pending_dir_metadata_deepest_first(
+    pending: &mut [(PathBuf, u32, i64, u32)],
+) -> io::Result<()> {
+    pending.sort_by(|a, b| {
+        b.0.components()
+            .count()
+            .cmp(&a.0.components().count())
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    for (dir_path, mode, mtime_secs, mtime_nanos) in pending.iter() {
+        fs::set_permissions(dir_path, fs::Permissions::from_mode(*mode & 0o777))?;
+        set_mtime_nofollow(dir_path, *mtime_secs, *mtime_nanos)?;
+    }
+    Ok(())
 }

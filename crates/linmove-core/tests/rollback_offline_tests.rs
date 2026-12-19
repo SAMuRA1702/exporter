@@ -659,3 +659,130 @@ fn regression_appimage_rollback_script_runs_system_rollback_when_user_layer_fail
         "--rollback sess-77"
     );
 }
+
+#[test]
+fn appimage_rollback_script_checks_path_and_appimage_dir_for_linmove_helper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let app_dir = tmp.path().join("appdir");
+    let path_bin = tmp.path().join("pathbin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::create_dir_all(&path_bin).unwrap();
+
+    let fake_appimage = app_dir.join("LinMove.AppImage");
+    fs::write(&fake_appimage, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_appimage, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let fake_journal = tmp.path().join("sys-sess-h.json");
+    fs::write(&fake_journal, "{}").unwrap();
+
+    let fake_sudo = path_bin.join("sudo");
+    fs::write(&fake_sudo, "#!/usr/bin/env bash\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&fake_sudo, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let script = write_appimage_rollback_script(&home, &fake_appimage, "sess-h").unwrap();
+    let body = fs::read_to_string(&script).unwrap();
+    assert!(body.contains("command -v linmove-helper"));
+    assert!(body.contains("$(dirname \"$APPIMAGE\")/linmove-helper"));
+
+    // Case 1: linmove-helper adjacent to $APPIMAGE when /usr/libexec/linmove-helper missing
+    let marker_adj = tmp.path().join("marker_adj.txt");
+    let adj_helper = app_dir.join("linmove-helper");
+    fs::write(
+        &adj_helper,
+        format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" > '{}'\n",
+            marker_adj.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&adj_helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let patched = body
+        .replace("/usr/libexec/linmove-helper", "/nonexistent/linmove-helper")
+        .replace(
+            "/var/lib/linmove/transactions/sess-h.json",
+            &fake_journal.to_string_lossy(),
+        );
+    let run_adj = tmp.path().join("run_adj.sh");
+    fs::write(&run_adj, &patched).unwrap();
+    fs::set_permissions(&run_adj, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let out_adj = std::process::Command::new("bash")
+        .arg(&run_adj)
+        .env("PATH", format!("{}:/usr/bin:/bin", path_bin.display()))
+        .output()
+        .unwrap();
+    assert!(
+        out_adj.status.success(),
+        "adjacent helper failed: {}",
+        String::from_utf8_lossy(&out_adj.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&marker_adj).unwrap().trim(),
+        "--rollback sess-h"
+    );
+
+    // Case 2: linmove-helper resolved via `command -v linmove-helper`
+    fs::remove_file(&adj_helper).unwrap();
+    let marker_path = tmp.path().join("marker_path.txt");
+    let path_helper = path_bin.join("linmove-helper");
+    fs::write(
+        &path_helper,
+        format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" > '{}'\n",
+            marker_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path_helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let out_path = std::process::Command::new("bash")
+        .arg(&run_adj)
+        .env("PATH", format!("{}:/usr/bin:/bin", path_bin.display()))
+        .output()
+        .unwrap();
+    assert!(
+        out_path.status.success(),
+        "PATH helper failed: {}",
+        String::from_utf8_lossy(&out_path.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&marker_path).unwrap().trim(),
+        "--rollback sess-h"
+    );
+}
+
+#[test]
+fn rollback_streams_files_larger_than_64_mib_and_dry_run_only_stats() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let target = home.join("big-backup.bin");
+    let backup = home.join(".linmove-backup/sess-big/big-backup.bin");
+    fs::create_dir_all(backup.parent().unwrap()).unwrap();
+
+    let large_len: u64 = 65 * 1024 * 1024 + 123;
+    let f = fs::File::create(&backup).unwrap();
+    f.set_len(large_len).unwrap();
+    drop(f);
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::write(&target, b"overwritten").unwrap();
+
+    let mut journal = make_journal("sess-big", 1_700_000_500, home);
+    journal.backups.push(BackupRecord {
+        target_path: target.to_string_lossy().into_owned(),
+        backup_path: Some(backup.to_string_lossy().into_owned()),
+        created_new: false,
+    });
+
+    let dry = rollback_user_layer(&journal, true).unwrap();
+    assert_eq!(dry.restored_files.len(), 1);
+    assert_eq!(fs::read(&target).unwrap(), b"overwritten");
+
+    let real = rollback_user_layer(&journal, false).unwrap();
+    assert_eq!(real.restored_files.len(), 1);
+    let meta = fs::metadata(&target).unwrap();
+    assert_eq!(meta.len(), large_len);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+}
