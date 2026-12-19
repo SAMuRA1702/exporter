@@ -503,11 +503,10 @@ fn check_internet_reachable_detects_open_and_closed_loopback_ports() {
         Duration::from_millis(200)
     ));
 
-    let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = closed_listener.local_addr().unwrap().port();
-    drop(closed_listener);
+    // Port 1 is outside Linux's ephemeral ip_local_port_range (avoiding TCP
+    // simultaneous-open self-connect on loopback) and is closed for unprivileged hosts.
     assert!(!check_internet_reachable(
-        &[("127.0.0.1", closed_port)],
+        &[("127.0.0.1", 1)],
         Duration::from_millis(200)
     ));
     assert!(!check_internet_reachable(&[], Duration::from_millis(100)));
