@@ -173,6 +173,7 @@ function createMockApi(
     closeRunningApps: vi.fn(async () => ({ terminated_pids: [], remaining: [] })),
     submitPlanToReceiver: vi.fn(async () => {}),
     confirmAndStartTransfer: vi.fn(async () => {}),
+    rejectTransfer: vi.fn(async () => {}),
     pauseTransfer: vi.fn(async () => {}),
     resumeTransfer: vi.fn(async () => {}),
     executeSystemLayer: vi.fn(async (): Promise<SystemLayerResult> => ({
@@ -631,5 +632,57 @@ describe("Screen 2: Pairing PIN (Sender & Receiver)", () => {
     expect(screen.getByText("05:00")).toBeInTheDocument();
     expect(screen.getByTestId("remaining-attempts")).toHaveTextContent("5");
     expect(screen.getByText(/Ожидание старого ноутбука/i)).toBeInTheDocument();
+  });
+
+  test("passes persisted interrupted active_session_id through submitPin on Sender after restart", async () => {
+    const user = userEvent.setup();
+    const { api, emitPeer } = createMockApi(
+      makeInitialState({
+        active_session_id: "sess-persisted-77",
+        current_plan: null,
+      }),
+    );
+
+    render(<App api={api} />);
+
+    // Clicking interrupted recovery banner keeps user ready to pair with resumeSessionId
+    await user.click(
+      await screen.findByRole("button", { name: /Продолжить прерванный переезд/i }),
+    );
+
+    await user.click(
+      await screen.findByRole("button", { name: /Отправить данные/i }),
+    );
+    await waitFor(() => {
+      expect(api.onDiscoveryPeer).toHaveBeenCalled();
+    });
+
+    emitPeer({
+      instance_id: "peer-1",
+      hostname: "new-laptop",
+      role: "receiver",
+      distro: "ubuntu",
+      de: "gnome",
+      free_gb: 500,
+      addr: "192.168.1.42:41791",
+      source: "mdns",
+    });
+
+    await user.click(await screen.findByText("new-laptop"));
+    await waitFor(() => {
+      expect(api.startPairing).toHaveBeenCalledWith(
+        "sender",
+        "192.168.1.42:41791",
+        "sess-persisted-77",
+      );
+    });
+
+    const pinInput = await screen.findByLabelText(/PIN-код/i);
+    await user.type(pinInput, "482910");
+    await user.click(screen.getByRole("button", { name: /Подтвердить PIN/i }));
+
+    await waitFor(() => {
+      expect(api.submitPin).toHaveBeenCalledWith("482910", "sess-persisted-77");
+    });
   });
 });

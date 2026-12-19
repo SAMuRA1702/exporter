@@ -159,7 +159,8 @@ function makeRichPlan(overrides: Partial<MigrationPlan> = {}): MigrationPlan {
           active_driver: "nouveau",
         },
         driver_summary: "Install akmod-nvidia proprietary driver",
-        install_hint: "akmod-nvidia",
+        install_hint: "sudo dnf install akmod-nvidia",
+        action_token: "fedora-nvidia-akmod",
         secure_boot_warning: true,
         requires_admin: true,
       },
@@ -251,6 +252,7 @@ function createMockApi(
     })),
     submitPlanToReceiver: vi.fn(async () => {}),
     confirmAndStartTransfer: vi.fn(async () => {}),
+    rejectTransfer: vi.fn(async () => {}),
     pauseTransfer: vi.fn(async () => {}),
     resumeTransfer: vi.fn(async () => {}),
     executeSystemLayer: vi.fn(async (): Promise<SystemLayerResult> => ({
@@ -491,7 +493,7 @@ describe("Screen 3: Smart Plan (Sender & Receiver)", () => {
     });
     const submitted = vi.mocked(harness.api.submitPlanToReceiver).mock.calls[0]?.[0];
     expect(submitted?.include_keyring).toBe(true);
-    expect(submitted?.system_ops.install_gpu_driver).toBe("akmod-nvidia");
+    expect(submitted?.system_ops.install_gpu_driver).toBe("fedora-nvidia-akmod");
     expect(await screen.findByTestId("transfer-screen")).toBeInTheDocument();
   });
 
@@ -929,5 +931,134 @@ describe("Round 1 Review Regressions", () => {
     expect(submitted?.system_ops.wifi_powersave_disable).toBe(true);
     expect(submitted?.system_ops.enable_ntsync).toBe(true);
     expect(submitted?.system_ops.set_vm_max_map_count).toBe(true);
+  });
+});
+
+describe("Final Fix Wave UI Regressions", () => {
+  test("disables GPU advisor toggle when action_token is null", async () => {
+    const user = userEvent.setup();
+    const plan = makeRichPlan({
+      hardware_recommendations: [
+        {
+          gpu: {
+            vendor: "nvidia",
+            model: "GeForce RTX 4070",
+            active_driver: "nouveau",
+          },
+          driver_summary: "Install proprietary NVIDIA driver",
+          install_hint: "Install the proprietary NVIDIA driver package for your distribution.",
+          action_token: null,
+          secure_boot_warning: false,
+          requires_admin: true,
+        },
+      ],
+    });
+    const harness = createMockApi(makeInitialState(), {
+      getMigrationPlan: vi.fn(async () => plan),
+    });
+
+    render(<App api={harness.api} />);
+    await navigateSenderToPlan(user, harness, 100);
+
+    const gpuToggle = screen.getByRole("checkbox", {
+      name: /Install the proprietary NVIDIA driver package/i,
+    });
+    expect(gpuToggle).toBeDisabled();
+    expect(gpuToggle).not.toBeChecked();
+  });
+
+  test("unchecking includeDe removes DE-only items from customizedPlan.items and sets enabled_by_default=false", async () => {
+    const user = userEvent.setup();
+    const base = makeRichPlan();
+    const plan = makeRichPlan({
+      items: [
+        ...base.items,
+        {
+          rel_path: ".config/kdeglobals",
+          size_bytes: 512,
+          is_dir: false,
+          category: "configs",
+        },
+        {
+          rel_path: ".config/kwinrc",
+          size_bytes: 512,
+          is_dir: false,
+          category: "configs",
+        },
+        {
+          rel_path: ".local/share/fonts",
+          size_bytes: 2048,
+          is_dir: true,
+          category: "configs",
+        },
+      ],
+      de_transfer: {
+        enabled_by_default: true,
+        compatible: true,
+        reason: "KDE Plasma 6 -> KDE Plasma 6",
+        items: [".config/kdeglobals", ".config/kwinrc", ".local/share/fonts"],
+        apply_on_next_login: true,
+      },
+    });
+    const harness = createMockApi(makeInitialState(), {
+      getMigrationPlan: vi.fn(async () => plan),
+    });
+
+    render(<App api={harness.api} />);
+    await navigateSenderToPlan(user, harness, 100);
+
+    const deToggle = screen.getByRole("checkbox", {
+      name: /Перенести настройки окружения рабочего стола/i,
+    });
+    expect(deToggle).toBeChecked();
+    await user.click(deToggle);
+    expect(deToggle).not.toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: /Начать переезд/i }));
+    await waitFor(() => {
+      expect(harness.api.submitPlanToReceiver).toHaveBeenCalledTimes(1);
+    });
+    const submitted = vi.mocked(harness.api.submitPlanToReceiver).mock.calls[0]?.[0];
+    expect(submitted?.de_transfer.enabled_by_default).toBe(false);
+    expect(submitted?.de_transfer.items).toEqual([]);
+    const rels = submitted?.items.map((i) => i.rel_path) ?? [];
+    expect(rels).not.toContain(".config/kdeglobals");
+    expect(rels).not.toContain(".config/kwinrc");
+    expect(rels).toContain(".local/share/fonts");
+    expect(rels).toContain("Documents");
+  });
+
+  test("ReceiverPlanView renders Reject button, calls rejectTransfer, and resets wizard", async () => {
+    const user = userEvent.setup();
+    const rejectTransfer = vi.fn(async () => {});
+    const harness = createMockApi(
+      makeInitialState({
+        profile: {
+          ...makeInitialState().profile,
+          hostname: "fedora-new",
+          username: "newalex",
+          home_dir: "/home/newalex",
+          free_bytes: 120 * GIB,
+        },
+      }),
+      { rejectTransfer },
+    );
+
+    render(<App api={harness.api} />);
+    await navigateReceiverToPlan(user, harness);
+
+    act(() => {
+      harness.emitPlanReady(makeRichPlan());
+    });
+
+    const rejectBtn = await screen.findByRole("button", { name: /Отклонить/i });
+    await user.click(rejectBtn);
+
+    await waitFor(() => {
+      expect(rejectTransfer).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      await screen.findByText("Выберите роль этого ноутбука"),
+    ).toBeInTheDocument();
   });
 });

@@ -64,6 +64,7 @@ export interface HardwareRecommendation {
   gpu: GpuInfo;
   driver_summary: string;
   install_hint: string;
+  action_token: string | null;
   secure_boot_warning: boolean;
   requires_admin: boolean;
 }
@@ -319,12 +320,20 @@ export interface LinmoveApi {
   startDiscovery(role: Role): Promise<void>;
   stopDiscovery(): Promise<void>;
   connectManualIp(addr: string): Promise<DiscoveredPeer>;
-  startPairing(role: Role, peerAddr?: string | null): Promise<PairingStatusEvent>;
-  submitPin(pin: string): Promise<PairingStatusEvent>;
+  startPairing(
+    role: Role,
+    peerAddr?: string | null,
+    resumeSessionId?: string | null,
+  ): Promise<PairingStatusEvent>;
+  submitPin(
+    pin: string,
+    resumeSessionId?: string | null,
+  ): Promise<PairingStatusEvent>;
   getMigrationPlan(): Promise<MigrationPlan>;
   closeRunningApps(appIds: string[]): Promise<CloseAppsResult>;
   submitPlanToReceiver(plan: MigrationPlan): Promise<void>;
   confirmAndStartTransfer(plan?: MigrationPlan | null): Promise<void>;
+  rejectTransfer(reason?: string | null): Promise<void>;
   pauseTransfer(): Promise<void>;
   resumeTransfer(): Promise<void>;
   executeSystemLayer(plan: SystemOpsPlan): Promise<SystemLayerResult>;
@@ -343,14 +352,21 @@ export const linmoveApi: LinmoveApi = {
   startDiscovery: (role) => invoke<void>("start_discovery", { role }),
   stopDiscovery: () => invoke<void>("stop_discovery"),
   connectManualIp: (addr) => invoke<DiscoveredPeer>("connect_manual_ip", { addr }),
-  startPairing: (role, peerAddr = null) =>
-    invoke<PairingStatusEvent>("start_pairing", { role, peerAddr }),
-  submitPin: (pin) => invoke<PairingStatusEvent>("submit_pin", { pin }),
+  startPairing: (role, peerAddr = null, resumeSessionId = null) =>
+    invoke<PairingStatusEvent>("start_pairing", {
+      role,
+      peerAddr,
+      resumeSessionId,
+    }),
+  submitPin: (pin, resumeSessionId = null) =>
+    invoke<PairingStatusEvent>("submit_pin", { pin, resumeSessionId }),
   getMigrationPlan: () => invoke<MigrationPlan>("get_migration_plan"),
   closeRunningApps: (appIds) => invoke<CloseAppsResult>("close_running_apps", { appIds }),
   submitPlanToReceiver: (plan) => invoke<void>("submit_plan_to_receiver", { plan }),
   confirmAndStartTransfer: (plan = null) =>
     invoke<void>("confirm_and_start_transfer", { plan }),
+  rejectTransfer: (reason = null) =>
+    invoke<void>("reject_transfer", { reason }),
   pauseTransfer: () => invoke<void>("pause_transfer"),
   resumeTransfer: () => invoke<void>("resume_transfer"),
   executeSystemLayer: (plan) => invoke<SystemLayerResult>("execute_system_layer", { plan }),

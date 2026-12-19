@@ -172,6 +172,8 @@
   "plan.submitting": "Sending plan…",
   "plan.receiver.accept": "Accept and start",
   "plan.receiver.starting": "Starting receiver…",
+  "plan.receiver.reject": "Reject",
+  "plan.receiver.rejecting": "Rejecting…",
   "plan.receiver.totalSize": "Total size",
   "plan.receiver.filesCount": "Files & configs",
   "plan.receiver.keyring": "Keyring",

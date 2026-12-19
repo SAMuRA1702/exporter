@@ -41,6 +41,62 @@ function printerKey(printer: CupsPrinter): string {
   return `${printer.name}\0${printer.uri}`;
 }
 
+function isGenericDeEntry(trimmed: string): boolean {
+  return (
+    trimmed === ".local/share/fonts" ||
+    trimmed === ".fonts" ||
+    trimmed === ".local/share/icons" ||
+    trimmed === ".icons" ||
+    trimmed === ".local/share/applications"
+  );
+}
+
+// Mirrors crates/linmove-core/src/diff.rs::is_de_only_path.
+function isDeOnlyPath(relPath: string): boolean {
+  const trimmed = relPath.replace(/\/+$/, "");
+  if (isGenericDeEntry(trimmed)) {
+    return false;
+  }
+  if (
+    trimmed.startsWith(".config/plasma") ||
+    trimmed === ".config/kwinrc" ||
+    trimmed === ".config/kdeglobals" ||
+    trimmed === ".config/kglobalshortcutsrc" ||
+    trimmed === ".local/share/plasma" ||
+    trimmed === ".local/share/color-schemes" ||
+    trimmed === ".local/share/aurorae" ||
+    trimmed === ".local/share/wallpapers" ||
+    trimmed === ".local/share/backgrounds" ||
+    trimmed === ".local/share/themes" ||
+    trimmed === ".themes" ||
+    trimmed === ".local/share/gnome-shell/extensions" ||
+    trimmed === ".config/Kvantum" ||
+    trimmed === ".local/share/Kvantum" ||
+    trimmed === ".config/gtk-3.0" ||
+    trimmed === ".config/gtk-4.0" ||
+    trimmed === ".gtkrc-2.0" ||
+    trimmed === ".config/systemd/user"
+  ) {
+    return true;
+  }
+  const prefixes = [
+    ".local/share/plasma/",
+    ".local/share/color-schemes/",
+    ".local/share/aurorae/",
+    ".local/share/wallpapers/",
+    ".local/share/backgrounds/",
+    ".local/share/themes/",
+    ".themes/",
+    ".local/share/gnome-shell/extensions/",
+    ".config/Kvantum/",
+    ".local/share/Kvantum/",
+    ".config/gtk-3.0/",
+    ".config/gtk-4.0/",
+    ".config/systemd/user/",
+  ];
+  return prefixes.some((prefix) => trimmed.startsWith(prefix));
+}
+
 // Mirrors crates/linmove-core/src/diff.rs::is_covered_by_items so we never
 // double-subtract AppImages whose bytes are already counted via a parent dir.
 function isCoveredByItems(
@@ -246,9 +302,15 @@ function SpaceIndicatorBar({
 
 function ReceiverPlanView({ plan }: { plan: MigrationPlan | null }) {
   const { t } = useI18n();
-  const { initialState, confirmAndStartTransfer, setStep, setError } =
-    useWizardStore();
+  const {
+    initialState,
+    confirmAndStartTransfer,
+    rejectTransfer,
+    setStep,
+    setError,
+  } = useWizardStore();
   const [starting, setStarting] = useState(false);
+  const [rejecting, setRejecting] = useState(false);
 
   if (plan === null) {
     return (
@@ -292,7 +354,7 @@ function ReceiverPlanView({ plan }: { plan: MigrationPlan | null }) {
   const systemOpsCount = countSystemOps(plan.system_ops);
 
   const handleConfirm = async (): Promise<void> => {
-    if (insufficient || starting) {
+    if (insufficient || starting || rejecting) {
       return;
     }
     setStarting(true);
@@ -303,6 +365,21 @@ function ReceiverPlanView({ plan }: { plan: MigrationPlan | null }) {
       setError(extractErrorMessage(err));
     } finally {
       setStarting(false);
+    }
+  };
+
+  const handleReject = async (): Promise<void> => {
+    if (starting || rejecting) {
+      return;
+    }
+    setRejecting(true);
+    setError(null);
+    try {
+      await rejectTransfer("Receiver rejected the migration plan.");
+    } catch (err: unknown) {
+      setError(extractErrorMessage(err));
+    } finally {
+      setRejecting(false);
     }
   };
 
@@ -481,14 +558,25 @@ function ReceiverPlanView({ plan }: { plan: MigrationPlan | null }) {
           <button
             type="button"
             className="btn btn-secondary"
+            disabled={starting || rejecting}
             onClick={() => setStep(2)}
           >
             {t("common.back")}
           </button>
           <button
             type="button"
+            className="btn btn-secondary"
+            disabled={starting || rejecting}
+            onClick={() => void handleReject()}
+          >
+            {rejecting
+              ? t("plan.receiver.rejecting")
+              : t("plan.receiver.reject")}
+          </button>
+          <button
+            type="button"
             className="btn btn-primary"
-            disabled={insufficient || starting}
+            disabled={insufficient || starting || rejecting}
             onClick={() => void handleConfirm()}
           >
             {starting ? (
@@ -696,7 +784,11 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
 
     const customizedPlan: MigrationPlan = {
       ...plan,
-      items: plan.items.filter((item) => selectedItemPaths.has(item.rel_path)),
+      items: plan.items.filter(
+        (item) =>
+          selectedItemPaths.has(item.rel_path) &&
+          (includeDe || !isDeOnlyPath(item.rel_path)),
+      ),
       de_transfer: {
         ...plan.de_transfer,
         enabled_by_default: includeDe,
@@ -1178,7 +1270,23 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
             <input
               type="checkbox"
               checked={includeDe}
-              onChange={(ev) => setIncludeDe(ev.target.checked)}
+              onChange={(ev) => {
+                const checked = ev.target.checked;
+                setIncludeDe(checked);
+                setSelectedItemPaths((prev) => {
+                  const next = new Set(prev);
+                  for (const item of plan.items) {
+                    if (isDeOnlyPath(item.rel_path)) {
+                      if (checked) {
+                        next.add(item.rel_path);
+                      } else {
+                        next.delete(item.rel_path);
+                      }
+                    }
+                  }
+                  return next;
+                });
+              }}
             />
             <span className="check-row-text">
               <span className="check-row-name">{t("plan.cat.de.toggle")}</span>
@@ -1397,7 +1505,9 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
             </h3>
             <div className="advisor-grid">
               {plan.hardware_recommendations.map((rec) => {
-                const isSelected = selectedGpuDriver === rec.install_hint;
+                const actionToken = rec.action_token;
+                const isSelected =
+                  actionToken !== null && selectedGpuDriver === actionToken;
                 return (
                   <div
                     key={`${rec.gpu.vendor}-${rec.gpu.model}-${rec.install_hint}`}
@@ -1435,10 +1545,13 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
                       <span className="check-row-left">
                         <input
                           type="checkbox"
+                          disabled={actionToken === null}
                           checked={isSelected}
                           onChange={(ev) =>
                             setSelectedGpuDriver(
-                              ev.target.checked ? rec.install_hint : null,
+                              ev.target.checked && actionToken !== null
+                                ? actionToken
+                                : null,
                             )
                           }
                         />

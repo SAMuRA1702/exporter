@@ -172,6 +172,8 @@
   "plan.submitting": "Отправка плана…",
   "plan.receiver.accept": "Принять и начать",
   "plan.receiver.starting": "Запуск приёма…",
+  "plan.receiver.reject": "Отклонить",
+  "plan.receiver.rejecting": "Отклонение…",
   "plan.receiver.totalSize": "Общий объём",
   "plan.receiver.filesCount": "Файлы и конфиги",
   "plan.receiver.keyring": "Связка ключей",

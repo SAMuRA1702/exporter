@@ -69,6 +69,7 @@ export interface WizardActions {
   closeRunningApps: (appIds: string[]) => Promise<CloseAppsResult>;
   submitPlanToReceiver: (plan: MigrationPlan) => Promise<void>;
   confirmAndStartTransfer: (plan?: MigrationPlan | null) => Promise<void>;
+  rejectTransfer: (reason?: string | null) => Promise<void>;
   pauseTransfer: () => Promise<void>;
   resumeTransfer: () => Promise<void>;
   executeSystemLayer: (plan: SystemOpsPlan) => Promise<SystemLayerResult>;
@@ -122,6 +123,7 @@ export function WizardProvider({ api = linmoveApi, children }: WizardProviderPro
   const [systemLayerResult, setSystemLayerResult] = useState<SystemLayerResult | null>(null);
   const [rollbackResult, setRollbackResult] = useState<RollbackSessionResponse | null>(null);
   const [resumeOnlineResult, setResumeOnlineResult] = useState<ResumeOnlineResult | null>(null);
+  const [resumeSessionId, setResumeSessionId] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
@@ -238,6 +240,9 @@ export function WizardProvider({ api = linmoveApi, children }: WizardProviderPro
           return;
         }
         setTransferDone(done);
+        if (!done.success && done.error !== null) {
+          setErrorBanner(done.error);
+        }
         const activePlan = migrationPlanRef.current;
         const receiverNeedsSystemStep =
           done.role === "receiver" &&
@@ -322,7 +327,10 @@ export function WizardProvider({ api = linmoveApi, children }: WizardProviderPro
       setPairingPending(true);
       setErrorBanner(null);
       try {
-        const event = await api.startPairing(targetRole, peerAddr);
+        const event =
+          resumeSessionId !== null
+            ? await api.startPairing(targetRole, peerAddr, resumeSessionId)
+            : await api.startPairing(targetRole, peerAddr);
         if (mountedRef.current) {
           setRole(targetRole);
           setPairingStatus(event);
@@ -341,7 +349,7 @@ export function WizardProvider({ api = linmoveApi, children }: WizardProviderPro
         }
       }
     },
-    [api],
+    [api, resumeSessionId],
   );
 
   const selectPeerAndPair = useCallback(
@@ -362,7 +370,10 @@ export function WizardProvider({ api = linmoveApi, children }: WizardProviderPro
       setPairingPending(true);
       setErrorBanner(null);
       try {
-        const event = await api.submitPin(pin);
+        const event =
+          resumeSessionId !== null
+            ? await api.submitPin(pin, resumeSessionId)
+            : await api.submitPin(pin);
         if (mountedRef.current) {
           setPairingStatus(event);
           if (event.status === "paired") {
@@ -395,24 +406,31 @@ export function WizardProvider({ api = linmoveApi, children }: WizardProviderPro
         }
       }
     },
-    [api, selectedPeer],
+    [api, resumeSessionId, selectedPeer],
   );
 
   const resumeInterruptedSession = useCallback(async (): Promise<void> => {
     setErrorBanner(null);
-    try {
-      const plan = await api.getMigrationPlan();
-      if (mountedRef.current) {
-        setMigrationPlan(plan);
-        setStep(3);
+    const activeId = initialState?.active_session_id ?? null;
+    if (initialState?.current_plan !== null && initialState?.current_plan !== undefined) {
+      try {
+        const plan = await api.getMigrationPlan();
+        if (mountedRef.current) {
+          setMigrationPlan(plan);
+          setStep(3);
+        }
+      } catch (err: unknown) {
+        if (mountedRef.current) {
+          setErrorBanner(extractErrorMessage(err));
+          setStep(2);
+        }
       }
-    } catch (err: unknown) {
-      if (mountedRef.current) {
-        setErrorBanner(extractErrorMessage(err));
-        setStep(2);
-      }
+      return;
     }
-  }, [api]);
+    if (activeId !== null) {
+      setResumeSessionId(activeId);
+    }
+  }, [api, initialState]);
 
   const refreshMigrationPlan = useCallback(async (): Promise<MigrationPlan> => {
     const plan = await api.getMigrationPlan();
@@ -530,8 +548,19 @@ export function WizardProvider({ api = linmoveApi, children }: WizardProviderPro
     setTransferLogs([]);
     setTransferDone(null);
     setSystemLayerResult(null);
+    setResumeSessionId(null);
     setErrorBanner(null);
   }, []);
+
+  const rejectTransfer = useCallback(
+    async (reason: string | null = null): Promise<void> => {
+      await api.rejectTransfer(reason);
+      if (mountedRef.current) {
+        resetWizard();
+      }
+    },
+    [api, resetWizard],
+  );
 
   const interruptedSessionId = initialState?.active_session_id ?? null;
 
@@ -569,6 +598,7 @@ export function WizardProvider({ api = linmoveApi, children }: WizardProviderPro
       closeRunningApps,
       submitPlanToReceiver,
       confirmAndStartTransfer,
+      rejectTransfer,
       pauseTransfer,
       resumeTransfer,
       executeSystemLayer,
@@ -612,6 +642,7 @@ export function WizardProvider({ api = linmoveApi, children }: WizardProviderPro
       closeRunningApps,
       submitPlanToReceiver,
       confirmAndStartTransfer,
+      rejectTransfer,
       pauseTransfer,
       resumeTransfer,
       executeSystemLayer,
