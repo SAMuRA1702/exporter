@@ -1,5 +1,6 @@
 //! Shared application state, typed IPC DTOs, control wire framing, and runtime helpers.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -19,7 +20,8 @@ use linmove_core::hardware::probe_local_gpus;
 use linmove_core::keyring::{send_keyring_entries, KeyringError, KeyringStore, SecretEntry};
 use linmove_core::model::{
     ElevationMode, FirewallStatus, FlatpakApp, GpuVendor, KeyringBackend, MigrationPlan,
-    PendingOnlinePlan, Role, RunningAppWarning, SystemOpsPlan, SystemProfile, TransactionJournal,
+    PeerComparison, PendingOnlinePlan, Role, RunningAppWarning, SystemOpsPlan, SystemProfile,
+    TransactionJournal,
 };
 use linmove_core::offline::{
     is_valid_flatpak_id, load_pending_online, mark_pending_online_completed, save_pending_online,
@@ -137,6 +139,8 @@ pub struct PairingStatusEvent {
     pub expires_in_secs: Option<u64>,
     pub peer_hostname: Option<String>,
     pub message: Option<String>,
+    #[serde(default)]
+    pub comparison: Option<PeerComparison>,
 }
 
 impl fmt::Debug for PairingStatusEvent {
@@ -150,6 +154,7 @@ impl fmt::Debug for PairingStatusEvent {
             .field("expires_in_secs", &self.expires_in_secs)
             .field("peer_hostname", &self.peer_hostname)
             .field("message", &self.message)
+            .field("has_comparison", &self.comparison.is_some())
             .finish()
     }
 }
@@ -516,6 +521,22 @@ pub fn apply_webkit_wayland_nvidia_fallback() {
         // Called strictly on the main thread before spawning Tokio/GTK threads.
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
+}
+
+/// Filters selected Flatpak apps down to only those not already installed on Receiver.
+pub fn filter_missing_flatpaks(
+    selected: &[FlatpakApp],
+    installed_on_receiver: &[FlatpakApp],
+) -> Vec<FlatpakApp> {
+    let installed_ids: HashSet<&str> = installed_on_receiver
+        .iter()
+        .map(|app| app.id.as_str())
+        .collect();
+    selected
+        .iter()
+        .filter(|app| !installed_ids.contains(app.id.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Executes non-interactive Flatpak installs via argv-only `Command` calls,
@@ -1356,10 +1377,35 @@ mod tests {
             expires_in_secs: Some(300),
             peer_hostname: None,
             message: None,
+            comparison: None,
         };
         let debug = format!("{event:?}");
         assert!(!debug.contains("123456"), "PIN leaked in Debug: {debug}");
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn filter_missing_flatpaks_skips_apps_already_present_on_receiver() {
+        let selected = vec![
+            FlatpakApp {
+                id: "org.telegram.desktop".into(),
+                scope: linmove_core::model::FlatpakScope::User,
+                data_bytes: 100,
+            },
+            FlatpakApp {
+                id: "org.gimp.GIMP".into(),
+                scope: linmove_core::model::FlatpakScope::User,
+                data_bytes: 200,
+            },
+        ];
+        let installed = vec![FlatpakApp {
+            id: "org.telegram.desktop".into(),
+            scope: linmove_core::model::FlatpakScope::System,
+            data_bytes: 0,
+        }];
+        let missing = filter_missing_flatpaks(&selected, &installed);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].id, "org.gimp.GIMP");
     }
 
     #[test]

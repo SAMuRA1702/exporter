@@ -191,6 +191,10 @@ pub struct SystemProfile {
     pub home_entries: Vec<HomeEntry>,
     pub has_libfuse2: bool,
     pub has_snapd: bool,
+    #[serde(default)]
+    pub has_flatpak: bool,
+    #[serde(default)]
+    pub user_groups: Vec<String>,
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -232,6 +236,8 @@ impl SystemProfile {
             home_entries: Vec::new(),
             has_libfuse2: true,
             has_snapd: false,
+            has_flatpak: true,
+            user_groups: Vec::new(),
         }
     }
 }
@@ -297,6 +303,86 @@ impl SystemOpsPlan {
     }
 }
 
+/// Compact summary of one machine's OS, DE, hardware, and package ecosystems for side-by-side UI comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct MachineSummary {
+    pub hostname: String,
+    pub username: String,
+    pub distro_id: String,
+    pub version_codename: Option<String>,
+    pub distro_family: DistroFamily,
+    pub de: DeKind,
+    pub free_bytes: u64,
+    pub keyring_backend: KeyringBackend,
+    pub has_flatpak: bool,
+    pub has_snapd: bool,
+    pub has_libfuse2: bool,
+    pub gpus: Vec<GpuInfo>,
+    pub secure_boot: bool,
+}
+
+impl MachineSummary {
+    /// Extracts a compact summary from a full [`SystemProfile`].
+    pub fn from_profile(profile: &SystemProfile) -> Self {
+        Self {
+            hostname: profile.hostname.clone(),
+            username: profile.username.clone(),
+            distro_id: profile.distro_id.clone(),
+            version_codename: profile.version_codename.clone(),
+            distro_family: profile.distro_family,
+            de: profile.de,
+            free_bytes: profile.free_bytes,
+            keyring_backend: profile.keyring_backend,
+            has_flatpak: profile.has_flatpak,
+            has_snapd: profile.has_snapd,
+            has_libfuse2: profile.has_libfuse2,
+            gpus: profile.gpus.clone(),
+            secure_boot: profile.secure_boot,
+        }
+    }
+}
+
+/// Presence and size status of a single `$HOME` transfer item on the Receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ItemSyncStatus {
+    pub rel_path: String,
+    pub exists_on_receiver: bool,
+    pub receiver_size_bytes: u64,
+}
+
+/// Cross-distro package translation pair shown in the UI (`source -> target`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CrossDistroPackageMapping {
+    pub source: String,
+    pub target: String,
+}
+
+/// Structured side-by-side comparison of what exists on Sender vs Receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PeerComparison {
+    pub sender: MachineSummary,
+    pub receiver: MachineSummary,
+    pub item_statuses: Vec<ItemSyncStatus>,
+    pub already_installed_flatpaks: Vec<String>,
+    pub missing_flatpaks: Vec<String>,
+    pub already_installed_appimages: Vec<String>,
+    pub missing_appimages: Vec<String>,
+    pub already_installed_snaps: Vec<String>,
+    pub missing_snaps: Vec<String>,
+    pub skipped_snaps_no_snapd: usize,
+    pub already_installed_packages: Vec<String>,
+    pub mapped_packages: Vec<CrossDistroPackageMapping>,
+    pub unmapped_packages: Vec<String>,
+    pub missing_groups: Vec<String>,
+    pub already_in_groups: Vec<String>,
+    pub already_present_hosts: Vec<HostEntry>,
+    pub already_present_printers: Vec<String>,
+}
+
 /// Full migration plan generated on Sender and confirmed by Receiver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -317,6 +403,8 @@ pub struct MigrationPlan {
     pub running_app_warnings: Vec<RunningAppWarning>,
     pub total_selected_bytes: u64,
     pub backup_estimate_bytes: u64,
+    #[serde(default)]
+    pub comparison: Option<PeerComparison>,
 }
 
 impl MigrationPlan {
@@ -345,6 +433,7 @@ impl MigrationPlan {
             running_app_warnings: Vec::new(),
             total_selected_bytes: 0,
             backup_estimate_bytes: 0,
+            comparison: None,
         }
     }
 }

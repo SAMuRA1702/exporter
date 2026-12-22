@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowLeftRight,
   ArrowRight,
   Box,
   ChevronDown,
@@ -23,9 +24,15 @@ import {
   countSystemOps,
   extractErrorMessage,
   formatBytes,
+  formatDeKind,
   type CupsPrinter,
+  type DistroFamily,
   type HostEntry,
+  type ItemSyncStatus,
+  type KeyringBackend,
+  type MachineSummary,
   type MigrationPlan,
+  type PeerComparison,
   type RunningAppWarning,
   type SpaceRequirement,
   type TransferItem,
@@ -300,10 +307,206 @@ function SpaceIndicatorBar({
   );
 }
 
+function formatDistroFamilyShort(family: DistroFamily): string {
+  switch (family) {
+    case "debian_apt":
+      return "apt";
+    case "fedora_dnf":
+      return "dnf";
+    case "arch_pacman":
+      return "pacman";
+    case "generic":
+      return "generic";
+  }
+}
+
+function formatDistroLabel(machine: MachineSummary): string {
+  const codename =
+    machine.version_codename !== null && machine.version_codename.length > 0
+      ? ` ${machine.version_codename}`
+      : "";
+  return `${machine.distro_id}${codename} (${formatDistroFamilyShort(machine.distro_family)})`;
+}
+
+function formatKeyringLabel(backend: KeyringBackend): string {
+  switch (backend) {
+    case "k_wallet":
+      return "KWallet";
+    case "gnome_keyring":
+      return "GNOME Keyring";
+    case "none":
+      return "—";
+  }
+}
+
+function deKindSameFamily(a: MachineSummary["de"], b: MachineSummary["de"]): boolean {
+  if (typeof a === "string" && typeof b === "string") {
+    return a === b;
+  }
+  return typeof a === "object" && typeof b === "object";
+}
+
+function SelectionActions({
+  selectedCount,
+  totalCount,
+  onSelectAll,
+  onClearAll,
+}: {
+  selectedCount: number;
+  totalCount: number;
+  onSelectAll: () => void;
+  onClearAll: () => void;
+}) {
+  const { t } = useI18n();
+  if (totalCount === 0) {
+    return null;
+  }
+  return (
+    <div className="plan-subsection-header">
+      <span className="field-hint tabular">
+        {t("plan.selectedCount", {
+          selected: selectedCount,
+          total: totalCount,
+        })}
+      </span>
+      <div className="session-row-actions">
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          disabled={selectedCount >= totalCount}
+          onClick={onSelectAll}
+        >
+          {t("plan.selectAll")}
+        </button>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          disabled={selectedCount === 0}
+          onClick={onClearAll}
+        >
+          {t("plan.clearAll")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function PeerComparisonPanel({ comparison }: { comparison: PeerComparison }) {
+  const { t } = useI18n();
+  const { sender, receiver } = comparison;
+  const sameFamily =
+    sender.distro_family === receiver.distro_family &&
+    sender.distro_family !== "generic";
+  const sameDe = deKindSameFamily(sender.de, receiver.de);
+  const userChanged = sender.username !== receiver.username;
+
+  const renderMachineCol = (roleLabel: string, m: MachineSummary) => {
+    const gpuLabel =
+      m.gpus.length > 0
+        ? m.gpus
+            .map((g) =>
+              g.active_driver !== null ? `${g.model} (${g.active_driver})` : g.model,
+            )
+            .join(", ")
+        : t("plan.compare.gpuNone");
+    return (
+      <div className="compare-col">
+        <span className="compare-col-role">{roleLabel}</span>
+        <span className="compare-col-host">
+          {m.hostname}{" "}
+          <span className="field-hint mono">({m.username})</span>
+        </span>
+        <div className="compare-meta-list">
+          <div className="compare-meta-row">
+            <span>{t("plan.compare.os")}</span>
+            <span className="mono">{formatDistroLabel(m)}</span>
+          </div>
+          <div className="compare-meta-row">
+            <span>{t("plan.compare.de")}</span>
+            <span>{formatDeKind(m.de)}</span>
+          </div>
+          <div className="compare-meta-row">
+            <span>{t("plan.compare.freeSpace")}</span>
+            <span className="tabular">{formatBytes(m.free_bytes)}</span>
+          </div>
+          <div className="compare-meta-row">
+            <span>{t("plan.compare.keyring")}</span>
+            <span>{formatKeyringLabel(m.keyring_backend)}</span>
+          </div>
+          <div className="compare-meta-row">
+            <span>{t("plan.compare.gpu")}</span>
+            <span>{gpuLabel}</span>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="compare-card" data-testid="peer-comparison-panel">
+      <div className="compare-header">
+        <span className="compare-title">
+          <ArrowLeftRight size={17} aria-hidden="true" />
+          {t("plan.compare.title")}
+        </span>
+        <div className="session-row-actions">
+          <span className={`badge ${sameFamily ? "badge-success" : "badge-accent"}`}>
+            {sameFamily
+              ? t("plan.compare.sameDistro")
+              : t("plan.compare.crossDistro")}
+          </span>
+          <span className={`badge ${sameDe ? "badge-success" : "badge-warning"}`}>
+            {sameDe ? t("plan.compare.deSame") : t("plan.compare.deDiff")}
+          </span>
+          {userChanged && (
+            <span className="badge badge-accent">
+              {t("plan.compare.userChanged")}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="compare-grid">
+        {renderMachineCol(t("plan.compare.sender"), sender)}
+        {renderMachineCol(t("plan.compare.receiver"), receiver)}
+      </div>
+
+      <div className="compare-caps">
+        <span className="field-hint">{t("plan.compare.ecosystems")}:</span>
+        <span
+          className={`badge ${receiver.has_flatpak ? "badge-success" : "badge-warning"}`}
+        >
+          Flatpak:{" "}
+          {receiver.has_flatpak
+            ? t("plan.compare.available")
+            : t("plan.compare.missing")}
+        </span>
+        <span
+          className={`badge ${receiver.has_libfuse2 ? "badge-success" : "badge-warning"}`}
+        >
+          libfuse2:{" "}
+          {receiver.has_libfuse2
+            ? t("plan.compare.available")
+            : t("plan.compare.missing")}
+        </span>
+        <span
+          className={`badge ${receiver.has_snapd ? "badge-success" : "badge-warning"}`}
+        >
+          Snap:{" "}
+          {receiver.has_snapd
+            ? t("plan.compare.available")
+            : t("plan.compare.missing")}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 function ReceiverPlanView({ plan }: { plan: MigrationPlan | null }) {
   const { t } = useI18n();
   const {
     initialState,
+    pairingStatus,
     confirmAndStartTransfer,
     rejectTransfer,
     setStep,
@@ -311,6 +514,7 @@ function ReceiverPlanView({ plan }: { plan: MigrationPlan | null }) {
   } = useWizardStore();
   const [starting, setStarting] = useState(false);
   const [rejecting, setRejecting] = useState(false);
+  const comparison = plan?.comparison ?? pairingStatus?.comparison ?? null;
 
   if (plan === null) {
     return (
@@ -319,6 +523,7 @@ function ReceiverPlanView({ plan }: { plan: MigrationPlan | null }) {
           <h1>{t("plan.receiver.title")}</h1>
           <p>{t("plan.receiver.subtitle")}</p>
         </div>
+        {comparison !== null && <PeerComparisonPanel comparison={comparison} />}
         <div className="panel empty-state">
           <LoaderCircle size={26} className="spinner" aria-hidden="true" />
           <strong>{t("plan.receiver.waitingTitle")}</strong>
@@ -389,6 +594,8 @@ function ReceiverPlanView({ plan }: { plan: MigrationPlan | null }) {
         <h1>{t("plan.receiver.title")}</h1>
         <p>{t("plan.receiver.subtitle")}</p>
       </div>
+
+      {comparison !== null && <PeerComparisonPanel comparison={comparison} />}
 
       <SpaceIndicatorBar
         requirement={spaceReq}
@@ -602,11 +809,31 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
   const {
     initialState,
     selectedPeer,
+    pairingStatus,
     closeRunningApps,
     submitPlanToReceiver,
     setStep,
     setError,
   } = useWizardStore();
+  const comparison = plan.comparison ?? pairingStatus?.comparison ?? null;
+  const itemStatusByPath = new Map<string, ItemSyncStatus>(
+    (comparison?.item_statuses ?? []).map((s) => [s.rel_path, s]),
+  );
+  const alreadyInstalledFlatpaks = new Set(
+    comparison?.already_installed_flatpaks ?? [],
+  );
+  const alreadyInstalledAppImages = new Set(
+    comparison?.already_installed_appimages ?? [],
+  );
+  const alreadyInstalledSnaps = new Set(
+    comparison?.already_installed_snaps ?? [],
+  );
+  const mappedSourcesByTarget = new Map<string, string[]>();
+  for (const mapping of comparison?.mapped_packages ?? []) {
+    const list = mappedSourcesByTarget.get(mapping.target) ?? [];
+    list.push(mapping.source);
+    mappedSourcesByTarget.set(mapping.target, list);
+  }
 
   const [runningWarnings, setRunningWarnings] = useState<RunningAppWarning[]>(
     () => plan.running_app_warnings,
@@ -726,12 +953,14 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
     plan.backup_estimate_bytes,
   );
 
-  // manual_peer populates free_gb: 0 when discovery metadata is unavailable.
+  // Prefer exact Receiver free_bytes from exchanged SystemProfile; fall back to discovery metadata.
   const receiverFreeBytes =
-    selectedPeer !== null &&
-    !(selectedPeer.source === "manual" && selectedPeer.free_gb === 0)
-      ? selectedPeer.free_gb * GIB_BYTES
-      : null;
+    comparison !== null
+      ? comparison.receiver.free_bytes
+      : selectedPeer !== null &&
+          !(selectedPeer.source === "manual" && selectedPeer.free_gb === 0)
+        ? selectedPeer.free_gb * GIB_BYTES
+        : null;
 
   const insufficientSpace =
     receiverFreeBytes !== null && spaceReq.totalRequiredBytes > receiverFreeBytes;
@@ -838,7 +1067,20 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
   };
 
   const receiverName =
-    selectedPeer?.hostname ?? plan.receiver_username ?? "Receiver";
+    comparison?.receiver.hostname ??
+    selectedPeer?.hostname ??
+    plan.receiver_username ??
+    "Receiver";
+
+  const selectedFilesCount = fileItems.filter((item) =>
+    selectedItemPaths.has(item.rel_path),
+  ).length;
+  const selectedKeysCount = keyAndConfigItems.filter((item) =>
+    selectedItemPaths.has(item.rel_path),
+  ).length;
+  const selectedGroupsKernelCount =
+    selectedGroups.size + (enableNtsync ? 1 : 0) + (setVmMaxMapCount ? 1 : 0);
+  const totalGroupsKernelCount = plan.system_ops.add_groups.length + 2;
 
   return (
     <section className="screen" data-testid="plan-screen">
@@ -846,6 +1088,8 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
         <h1>{t("plan.sender.title")}</h1>
         <p>{t("plan.sender.subtitle", { receiver: receiverName })}</p>
       </div>
+
+      {comparison !== null && <PeerComparisonPanel comparison={comparison} />}
 
       {runningWarnings.length > 0 && (
         <div
@@ -920,63 +1164,68 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
           <div className="muted-box">{t("plan.emptyCategory")}</div>
         ) : (
           <>
-            <div className="plan-subsection-header">
-              <span className="field-hint tabular">
-                {t("plan.itemsCount", { count: fileItems.length })}
-              </span>
-              <div className="session-row-actions">
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() =>
-                    setSelectedItemPaths((prev) => {
-                      const next = new Set(prev);
-                      for (const item of fileItems) {
-                        next.add(item.rel_path);
-                      }
-                      return next;
-                    })
+            <SelectionActions
+              selectedCount={selectedFilesCount}
+              totalCount={fileItems.length}
+              onSelectAll={() =>
+                setSelectedItemPaths((prev) => {
+                  const next = new Set(prev);
+                  for (const item of fileItems) {
+                    next.add(item.rel_path);
                   }
-                >
-                  {t("plan.selectAll")}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() =>
-                    setSelectedItemPaths((prev) => {
-                      const next = new Set(prev);
-                      for (const item of fileItems) {
-                        next.delete(item.rel_path);
-                      }
-                      return next;
-                    })
+                  return next;
+                })
+              }
+              onClearAll={() =>
+                setSelectedItemPaths((prev) => {
+                  const next = new Set(prev);
+                  for (const item of fileItems) {
+                    next.delete(item.rel_path);
                   }
-                >
-                  {t("plan.clearAll")}
-                </button>
-              </div>
-            </div>
+                  return next;
+                })
+              }
+            />
             <div className="check-list">
-              {fileItems.map((item) => (
-                <label key={item.rel_path} className="check-row">
-                  <span className="check-row-left">
-                    <input
-                      type="checkbox"
-                      checked={selectedItemPaths.has(item.rel_path)}
-                      onChange={() =>
-                        toggleInSet(setSelectedItemPaths, item.rel_path)
-                      }
-                    />
-                    <span className="check-row-text">
-                      <span className="check-row-name mono">{item.rel_path}</span>
+              {fileItems.map((item) => {
+                const syncStatus = itemStatusByPath.get(item.rel_path);
+                return (
+                  <label key={item.rel_path} className="check-row">
+                    <span className="check-row-left">
+                      <input
+                        type="checkbox"
+                        checked={selectedItemPaths.has(item.rel_path)}
+                        onChange={() =>
+                          toggleInSet(setSelectedItemPaths, item.rel_path)
+                        }
+                      />
+                      <span className="check-row-text">
+                        <span className="check-row-name mono">{item.rel_path}</span>
+                      </span>
                     </span>
-                  </span>
-                  <span className="check-row-right tabular field-hint">
-                    {formatBytes(item.size_bytes)}
-                  </span>
-                </label>
-              ))}
+                    <span className="check-row-right">
+                      {syncStatus !== undefined && (
+                        <span
+                          className={`badge ${
+                            syncStatus.exists_on_receiver
+                              ? "badge-warning"
+                              : "badge-success"
+                          }`}
+                        >
+                          {syncStatus.exists_on_receiver
+                            ? t("plan.status.existsBackup", {
+                                size: formatBytes(syncStatus.receiver_size_bytes),
+                              })
+                            : t("plan.status.newOnReceiver")}
+                        </span>
+                      )}
+                      <span className="tabular field-hint">
+                        {formatBytes(item.size_bytes)}
+                      </span>
+                    </span>
+                  </label>
+                );
+              })}
             </div>
           </>
         )}
@@ -992,34 +1241,76 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
         {keyAndConfigItems.length === 0 ? (
           <div className="muted-box">{t("plan.emptyCategory")}</div>
         ) : (
-          <div className="check-list">
-            {keyAndConfigItems.map((item) => (
-              <label key={item.rel_path} className="check-row">
-                <span className="check-row-left">
-                  <input
-                    type="checkbox"
-                    checked={selectedItemPaths.has(item.rel_path)}
-                    onChange={() =>
-                      toggleInSet(setSelectedItemPaths, item.rel_path)
-                    }
-                  />
-                  <span className="check-row-text">
-                    <span className="check-row-name mono">{item.rel_path}</span>
-                  </span>
-                </span>
-                <span className="check-row-right">
-                  {item.category === "keys" && (
-                    <span className="badge badge-success">
-                      {t("plan.cat.keys.badgeKey")}
+          <>
+            <SelectionActions
+              selectedCount={selectedKeysCount}
+              totalCount={keyAndConfigItems.length}
+              onSelectAll={() =>
+                setSelectedItemPaths((prev) => {
+                  const next = new Set(prev);
+                  for (const item of keyAndConfigItems) {
+                    next.add(item.rel_path);
+                  }
+                  return next;
+                })
+              }
+              onClearAll={() =>
+                setSelectedItemPaths((prev) => {
+                  const next = new Set(prev);
+                  for (const item of keyAndConfigItems) {
+                    next.delete(item.rel_path);
+                  }
+                  return next;
+                })
+              }
+            />
+            <div className="check-list">
+              {keyAndConfigItems.map((item) => {
+                const syncStatus = itemStatusByPath.get(item.rel_path);
+                return (
+                  <label key={item.rel_path} className="check-row">
+                    <span className="check-row-left">
+                      <input
+                        type="checkbox"
+                        checked={selectedItemPaths.has(item.rel_path)}
+                        onChange={() =>
+                          toggleInSet(setSelectedItemPaths, item.rel_path)
+                        }
+                      />
+                      <span className="check-row-text">
+                        <span className="check-row-name mono">{item.rel_path}</span>
+                      </span>
                     </span>
-                  )}
-                  <span className="tabular field-hint">
-                    {formatBytes(item.size_bytes)}
-                  </span>
-                </span>
-              </label>
-            ))}
-          </div>
+                    <span className="check-row-right">
+                      {item.category === "keys" && (
+                        <span className="badge badge-success">
+                          {t("plan.cat.keys.badgeKey")}
+                        </span>
+                      )}
+                      {syncStatus !== undefined && (
+                        <span
+                          className={`badge ${
+                            syncStatus.exists_on_receiver
+                              ? "badge-warning"
+                              : "badge-success"
+                          }`}
+                        >
+                          {syncStatus.exists_on_receiver
+                            ? t("plan.status.existsBackup", {
+                                size: formatBytes(syncStatus.receiver_size_bytes),
+                              })
+                            : t("plan.status.newOnReceiver")}
+                        </span>
+                      )}
+                      <span className="tabular field-hint">
+                        {formatBytes(item.size_bytes)}
+                      </span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </>
         )}
 
         <div className="plan-subsection">
@@ -1070,29 +1361,64 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
         {/* Flatpak */}
         <div className="plan-subsection">
           <h3 className="plan-subsection-title">{t("plan.cat.apps.flatpak")}</h3>
+          {comparison !== null &&
+            !comparison.receiver.has_flatpak &&
+            (plan.flatpaks.length > 0 || plan.heavy_flatpaks.length > 0) && (
+              <div className="alert alert-warning">
+                <p className="alert-desc">
+                  {t("plan.status.flatpakMissingOnReceiver")}
+                </p>
+              </div>
+            )}
           {plan.flatpaks.length === 0 ? (
             <div className="muted-box">{t("plan.emptyCategory")}</div>
           ) : (
-            <div className="check-list">
-              {plan.flatpaks.map((app) => (
-                <label key={app.id} className="check-row">
-                  <span className="check-row-left">
-                    <input
-                      type="checkbox"
-                      checked={selectedFlatpaks.has(app.id)}
-                      onChange={() => toggleInSet(setSelectedFlatpaks, app.id)}
-                    />
-                    <span className="check-row-text">
-                      <span className="check-row-name mono">{app.id}</span>
-                      <span className="check-row-note">{app.scope}</span>
-                    </span>
-                  </span>
-                  <span className="check-row-right tabular field-hint">
-                    {formatBytes(app.data_bytes)}
-                  </span>
-                </label>
-              ))}
-            </div>
+            <>
+              <SelectionActions
+                selectedCount={selectedFlatpaks.size}
+                totalCount={plan.flatpaks.length}
+                onSelectAll={() =>
+                  setSelectedFlatpaks(new Set(plan.flatpaks.map((app) => app.id)))
+                }
+                onClearAll={() => setSelectedFlatpaks(new Set())}
+              />
+              <div className="check-list">
+                {plan.flatpaks.map((app) => {
+                  const alreadyOnReceiver = alreadyInstalledFlatpaks.has(app.id);
+                  return (
+                    <label key={app.id} className="check-row">
+                      <span className="check-row-left">
+                        <input
+                          type="checkbox"
+                          checked={selectedFlatpaks.has(app.id)}
+                          onChange={() => toggleInSet(setSelectedFlatpaks, app.id)}
+                        />
+                        <span className="check-row-text">
+                          <span className="check-row-name mono">{app.id}</span>
+                          <span className="check-row-note">{app.scope}</span>
+                        </span>
+                      </span>
+                      <span className="check-row-right">
+                        {comparison !== null && (
+                          <span
+                            className={`badge ${
+                              alreadyOnReceiver ? "badge-success" : "badge-accent"
+                            }`}
+                          >
+                            {alreadyOnReceiver
+                              ? t("plan.status.alreadyInstalledDataOnly")
+                              : t("plan.status.willInstallAndData")}
+                          </span>
+                        )}
+                        <span className="tabular field-hint">
+                          {formatBytes(app.data_bytes)}
+                        </span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </>
           )}
         </div>
 
@@ -1107,29 +1433,53 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
                 {t("plan.cat.apps.heavyBadge")}
               </span>
             </div>
+            <SelectionActions
+              selectedCount={selectedHeavyFlatpaks.size}
+              totalCount={plan.heavy_flatpaks.length}
+              onSelectAll={() =>
+                setSelectedHeavyFlatpaks(
+                  new Set(plan.heavy_flatpaks.map((app) => app.id)),
+                )
+              }
+              onClearAll={() => setSelectedHeavyFlatpaks(new Set())}
+            />
             <div className="check-list">
-              {plan.heavy_flatpaks.map((app) => (
-                <label key={app.id} className="check-row">
-                  <span className="check-row-left">
-                    <input
-                      type="checkbox"
-                      checked={selectedHeavyFlatpaks.has(app.id)}
-                      onChange={() =>
-                        toggleInSet(setSelectedHeavyFlatpaks, app.id)
-                      }
-                    />
-                    <span className="check-row-text">
-                      <span className="check-row-name mono">{app.id}</span>
-                      <span className="check-row-note">{app.scope}</span>
+              {plan.heavy_flatpaks.map((app) => {
+                const alreadyOnReceiver = alreadyInstalledFlatpaks.has(app.id);
+                return (
+                  <label key={app.id} className="check-row">
+                    <span className="check-row-left">
+                      <input
+                        type="checkbox"
+                        checked={selectedHeavyFlatpaks.has(app.id)}
+                        onChange={() =>
+                          toggleInSet(setSelectedHeavyFlatpaks, app.id)
+                        }
+                      />
+                      <span className="check-row-text">
+                        <span className="check-row-name mono">{app.id}</span>
+                        <span className="check-row-note">{app.scope}</span>
+                      </span>
                     </span>
-                  </span>
-                  <span className="check-row-right">
-                    <span className="badge badge-warning tabular">
-                      {formatBytes(app.data_bytes)}
+                    <span className="check-row-right">
+                      {comparison !== null && (
+                        <span
+                          className={`badge ${
+                            alreadyOnReceiver ? "badge-success" : "badge-accent"
+                          }`}
+                        >
+                          {alreadyOnReceiver
+                            ? t("plan.status.alreadyInstalledDataOnly")
+                            : t("plan.status.willInstallAndData")}
+                        </span>
+                      )}
+                      <span className="badge badge-warning tabular">
+                        {formatBytes(app.data_bytes)}
+                      </span>
                     </span>
-                  </span>
-                </label>
-              ))}
+                  </label>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1141,58 +1491,130 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
               <h3 className="plan-subsection-title">
                 {t("plan.cat.apps.appimage")}
               </h3>
-              <span className="badge badge-warning">
-                {t("plan.cat.apps.libfuseCheckReceiver")}
+              <span
+                className={`badge ${
+                  comparison !== null
+                    ? comparison.receiver.has_libfuse2
+                      ? "badge-success"
+                      : "badge-warning"
+                    : "badge-warning"
+                }`}
+              >
+                {comparison !== null
+                  ? comparison.receiver.has_libfuse2
+                    ? t("plan.cat.apps.libfusePresent")
+                    : t("plan.cat.apps.libfuseMissing")
+                  : t("plan.cat.apps.libfuseCheckReceiver")}
               </span>
             </div>
+            <SelectionActions
+              selectedCount={selectedAppImages.size}
+              totalCount={plan.appimages.length}
+              onSelectAll={() =>
+                setSelectedAppImages(new Set(plan.appimages.map((app) => app.path)))
+              }
+              onClearAll={() => setSelectedAppImages(new Set())}
+            />
             <div className="check-list">
-              {plan.appimages.map((app) => (
-                <label key={app.path} className="check-row">
-                  <span className="check-row-left">
-                    <input
-                      type="checkbox"
-                      checked={selectedAppImages.has(app.path)}
-                      onChange={() =>
-                        toggleInSet(setSelectedAppImages, app.path)
-                      }
-                    />
-                    <span className="check-row-text">
-                      <span className="check-row-name">{app.name}</span>
-                      <span className="check-row-note mono">{app.path}</span>
+              {plan.appimages.map((app) => {
+                const alreadyOnReceiver = alreadyInstalledAppImages.has(app.path);
+                return (
+                  <label key={app.path} className="check-row">
+                    <span className="check-row-left">
+                      <input
+                        type="checkbox"
+                        checked={selectedAppImages.has(app.path)}
+                        onChange={() =>
+                          toggleInSet(setSelectedAppImages, app.path)
+                        }
+                      />
+                      <span className="check-row-text">
+                        <span className="check-row-name">{app.name}</span>
+                        <span className="check-row-note mono">{app.path}</span>
+                      </span>
                     </span>
-                  </span>
-                  <span className="check-row-right tabular field-hint">
-                    {formatBytes(app.size_bytes)}
-                  </span>
-                </label>
-              ))}
+                    <span className="check-row-right">
+                      {comparison !== null && (
+                        <span
+                          className={`badge ${
+                            alreadyOnReceiver ? "badge-warning" : "badge-success"
+                          }`}
+                        >
+                          {alreadyOnReceiver
+                            ? t("plan.status.alreadyPresent")
+                            : t("plan.status.newOnReceiver")}
+                        </span>
+                      )}
+                      <span className="tabular field-hint">
+                        {formatBytes(app.size_bytes)}
+                      </span>
+                    </span>
+                  </label>
+                );
+              })}
             </div>
           </div>
         )}
 
         {/* Snap */}
-        {plan.snaps.length > 0 && (
+        {(plan.snaps.length > 0 || (comparison?.skipped_snaps_no_snapd ?? 0) > 0) && (
           <div className="plan-subsection">
             <h3 className="plan-subsection-title">{t("plan.cat.apps.snap")}</h3>
-            <div className="check-list">
-              {plan.snaps.map((snap) => (
-                <label key={snap.name} className="check-row">
-                  <span className="check-row-left">
-                    <input
-                      type="checkbox"
-                      checked={selectedSnaps.has(snap.name)}
-                      onChange={() => toggleInSet(setSelectedSnaps, snap.name)}
-                    />
-                    <span className="check-row-text">
-                      <span className="check-row-name mono">{snap.name}</span>
-                    </span>
-                  </span>
-                  {snap.classic && (
-                    <span className="badge">{t("plan.cat.apps.snapClassic")}</span>
-                  )}
-                </label>
-              ))}
-            </div>
+            {(comparison?.skipped_snaps_no_snapd ?? 0) > 0 && plan.snaps.length === 0 ? (
+              <div className="muted-box">
+                {t("plan.status.snapdMissingOnReceiver", {
+                  count: comparison?.skipped_snaps_no_snapd ?? 0,
+                })}
+              </div>
+            ) : (
+              <>
+                <SelectionActions
+                  selectedCount={selectedSnaps.size}
+                  totalCount={plan.snaps.length}
+                  onSelectAll={() =>
+                    setSelectedSnaps(new Set(plan.snaps.map((snap) => snap.name)))
+                  }
+                  onClearAll={() => setSelectedSnaps(new Set())}
+                />
+                <div className="check-list">
+                  {plan.snaps.map((snap) => {
+                    const alreadyOnReceiver = alreadyInstalledSnaps.has(snap.name);
+                    return (
+                      <label key={snap.name} className="check-row">
+                        <span className="check-row-left">
+                          <input
+                            type="checkbox"
+                            checked={selectedSnaps.has(snap.name)}
+                            onChange={() => toggleInSet(setSelectedSnaps, snap.name)}
+                          />
+                          <span className="check-row-text">
+                            <span className="check-row-name mono">{snap.name}</span>
+                          </span>
+                        </span>
+                        <span className="check-row-right">
+                          {comparison !== null && (
+                            <span
+                              className={`badge ${
+                                alreadyOnReceiver ? "badge-success" : "badge-accent"
+                              }`}
+                            >
+                              {alreadyOnReceiver
+                                ? t("plan.status.alreadyPresent")
+                                : t("plan.status.willInstall")}
+                            </span>
+                          )}
+                          {snap.classic && (
+                            <span className="badge">
+                              {t("plan.cat.apps.snapClassic")}
+                            </span>
+                          )}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </>
+            )}
           </div>
         )}
 
@@ -1204,22 +1626,75 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
           {plan.system_ops.install_packages.length === 0 ? (
             <div className="muted-box">{t("plan.cat.apps.packagesEmpty")}</div>
           ) : (
-            <div className="check-list">
-              {plan.system_ops.install_packages.map((pkg) => (
-                <label key={pkg} className="check-row">
-                  <span className="check-row-left">
-                    <input
-                      type="checkbox"
-                      checked={selectedPackages.has(pkg)}
-                      onChange={() => toggleInSet(setSelectedPackages, pkg)}
-                    />
-                    <span className="check-row-name mono">{pkg}</span>
-                  </span>
-                </label>
-              ))}
-            </div>
+            <>
+              <SelectionActions
+                selectedCount={selectedPackages.size}
+                totalCount={plan.system_ops.install_packages.length}
+                onSelectAll={() =>
+                  setSelectedPackages(new Set(plan.system_ops.install_packages))
+                }
+                onClearAll={() => setSelectedPackages(new Set())}
+              />
+              <div className="check-list">
+                {plan.system_ops.install_packages.map((pkg) => {
+                  const mappedFrom = mappedSourcesByTarget.get(pkg);
+                  return (
+                    <label key={pkg} className="check-row">
+                      <span className="check-row-left">
+                        <input
+                          type="checkbox"
+                          checked={selectedPackages.has(pkg)}
+                          onChange={() => toggleInSet(setSelectedPackages, pkg)}
+                        />
+                        <span className="check-row-name mono">{pkg}</span>
+                      </span>
+                      {mappedFrom !== undefined && mappedFrom.length > 0 && (
+                        <span className="badge badge-accent mono">
+                          {t("plan.status.mappedFrom", {
+                            source: mappedFrom.join(", "),
+                          })}
+                        </span>
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            </>
           )}
-          <p className="field-hint">{t("plan.cat.apps.unmappedNote")}</p>
+          {comparison !== null && comparison.already_installed_packages.length > 0 && (
+            <details className="compare-details">
+              <summary>
+                {t("plan.status.alreadyInstalledPkgs", {
+                  count: comparison.already_installed_packages.length,
+                })}
+              </summary>
+              <div className="chip-grid">
+                {comparison.already_installed_packages.map((pkg) => (
+                  <span key={pkg} className="badge badge-success mono">
+                    {pkg}
+                  </span>
+                ))}
+              </div>
+            </details>
+          )}
+          {comparison !== null && comparison.unmapped_packages.length > 0 ? (
+            <details className="compare-details" open>
+              <summary>
+                {t("plan.status.unmappedPkgs", {
+                  count: comparison.unmapped_packages.length,
+                })}
+              </summary>
+              <div className="chip-grid">
+                {comparison.unmapped_packages.map((pkg) => (
+                  <span key={pkg} className="badge badge-warning mono">
+                    {pkg}
+                  </span>
+                ))}
+              </div>
+            </details>
+          ) : (
+            <p className="field-hint">{t("plan.cat.apps.unmappedNote")}</p>
+          )}
         </div>
 
         {/* AUR reference list */}
@@ -1335,6 +1810,16 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
             <div className="muted-box">{t("plan.cat.system.hostsEmpty")}</div>
           ) : (
             <>
+              <SelectionActions
+                selectedCount={selectedHosts.size}
+                totalCount={plan.system_ops.hosts_entries.length}
+                onSelectAll={() =>
+                  setSelectedHosts(
+                    new Set(plan.system_ops.hosts_entries.map(hostEntryKey)),
+                  )
+                }
+                onClearAll={() => setSelectedHosts(new Set())}
+              />
               <div className="diff-viewer" data-testid="sender-hosts-diff">
                 {plan.system_ops.hosts_entries.map((entry) => {
                   const key = hostEntryKey(entry);
@@ -1372,41 +1857,71 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
               </div>
             </>
           )}
+          {comparison !== null && comparison.already_present_hosts.length > 0 && (
+            <p className="field-hint">
+              {t("plan.status.alreadyHosts", {
+                count: comparison.already_present_hosts.length,
+              })}
+            </p>
+          )}
         </div>
 
         {/* CUPS printers */}
-        {plan.system_ops.cups_printers.length > 0 && (
+        {(plan.system_ops.cups_printers.length > 0 ||
+          (comparison?.already_present_printers.length ?? 0) > 0) && (
           <div className="plan-subsection">
             <h3 className="plan-subsection-title">
               {t("plan.cat.system.printers")}
             </h3>
-            <div className="check-list">
-              {plan.system_ops.cups_printers.map((printer) => {
-                const key = printerKey(printer);
-                return (
-                  <label key={key} className="check-row">
-                    <span className="check-row-left">
-                      <input
-                        type="checkbox"
-                        checked={selectedPrinters.has(key)}
-                        onChange={() => toggleInSet(setSelectedPrinters, key)}
-                      />
-                      <span className="check-row-text">
-                        <span className="check-row-name">{printer.name}</span>
-                        <span className="check-row-note mono">
-                          {printer.uri} · {printer.paper}
+            {plan.system_ops.cups_printers.length > 0 && (
+              <>
+                <SelectionActions
+                  selectedCount={selectedPrinters.size}
+                  totalCount={plan.system_ops.cups_printers.length}
+                  onSelectAll={() =>
+                    setSelectedPrinters(
+                      new Set(plan.system_ops.cups_printers.map(printerKey)),
+                    )
+                  }
+                  onClearAll={() => setSelectedPrinters(new Set())}
+                />
+                <div className="check-list">
+                  {plan.system_ops.cups_printers.map((printer) => {
+                    const key = printerKey(printer);
+                    return (
+                      <label key={key} className="check-row">
+                        <span className="check-row-left">
+                          <input
+                            type="checkbox"
+                            checked={selectedPrinters.has(key)}
+                            onChange={() => toggleInSet(setSelectedPrinters, key)}
+                          />
+                          <span className="check-row-text">
+                            <span className="check-row-name">{printer.name}</span>
+                            <span className="check-row-note mono">
+                              {printer.uri} · {printer.paper}
+                            </span>
+                          </span>
                         </span>
-                      </span>
-                    </span>
-                    {printer.is_default && (
-                      <span className="badge badge-accent">
-                        {t("plan.cat.system.defaultPrinter")}
-                      </span>
-                    )}
-                  </label>
-                );
-              })}
-            </div>
+                        {printer.is_default && (
+                          <span className="badge badge-accent">
+                            {t("plan.cat.system.defaultPrinter")}
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+            {comparison !== null &&
+              comparison.already_present_printers.length > 0 && (
+                <p className="field-hint">
+                  {t("plan.status.alreadyPrinters", {
+                    printers: comparison.already_present_printers.join(", "),
+                  })}
+                </p>
+              )}
           </div>
         )}
 
@@ -1454,6 +1969,20 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
           <h3 className="plan-subsection-title">
             {t("plan.cat.system.groupsKernel")}
           </h3>
+          <SelectionActions
+            selectedCount={selectedGroupsKernelCount}
+            totalCount={totalGroupsKernelCount}
+            onSelectAll={() => {
+              setSelectedGroups(new Set(plan.system_ops.add_groups));
+              setEnableNtsync(true);
+              setSetVmMaxMapCount(true);
+            }}
+            onClearAll={() => {
+              setSelectedGroups(new Set());
+              setEnableNtsync(false);
+              setSetVmMaxMapCount(false);
+            }}
+          />
           <div className="check-list">
             {plan.system_ops.add_groups.map((group) => (
               <label key={group} className="check-row">
@@ -1494,6 +2023,13 @@ function SenderPlanView({ plan }: { plan: MigrationPlan }) {
               </span>
             </label>
           </div>
+          {comparison !== null && comparison.already_in_groups.length > 0 && (
+            <p className="field-hint">
+              {t("plan.status.alreadyInGroups", {
+                groups: comparison.already_in_groups.join(", "),
+              })}
+            </p>
+          )}
         </div>
 
         {/* Hardware Advisor cards */}

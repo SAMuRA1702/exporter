@@ -1343,3 +1343,183 @@ Good\torg.mozilla.firefox\tstable
         .unwrap();
     assert!(dash_pos < id_pos);
 }
+
+#[test]
+fn build_peer_comparison_reports_present_missing_mapped_unmapped_and_groups() {
+    let mut sender =
+        SystemProfile::sample_for_test(DistroFamily::DebianApt, DeKind::KdePlasma { major: 6 });
+    sender.hostname = "old-thinkpad".into();
+    sender.username = "alice".into();
+    sender.has_flatpak = true;
+    sender.has_snapd = true;
+    sender.user_groups = vec![
+        "alice".into(),
+        "dialout".into(),
+        "gamemode".into(),
+        "sudo".into(),
+    ];
+    sender.home_entries = vec![
+        HomeEntry {
+            rel_path: "Documents".into(),
+            size_bytes: 2_000,
+            is_dir: true,
+            is_hidden: false,
+            selected_by_default: true,
+        },
+        HomeEntry {
+            rel_path: "Projects".into(),
+            size_bytes: 5_000,
+            is_dir: true,
+            is_hidden: false,
+            selected_by_default: true,
+        },
+    ];
+    sender.flatpaks = vec![
+        FlatpakApp {
+            id: "org.telegram.desktop".into(),
+            scope: FlatpakScope::User,
+            data_bytes: 100,
+        },
+        FlatpakApp {
+            id: "org.gimp.GIMP".into(),
+            scope: FlatpakScope::User,
+            data_bytes: 200,
+        },
+    ];
+    sender.appimages = vec![
+        AppImageInfo {
+            name: "Obsidian".into(),
+            path: "Applications/Obsidian.AppImage".into(),
+            desktop_entry: None,
+            size_bytes: 100,
+        },
+        AppImageInfo {
+            name: "Krita".into(),
+            path: "Applications/Krita.AppImage".into(),
+            desktop_entry: None,
+            size_bytes: 150,
+        },
+    ];
+    sender.snaps = vec![
+        SnapApp {
+            name: "code".into(),
+            classic: true,
+        },
+        SnapApp {
+            name: "spotify".into(),
+            classic: false,
+        },
+    ];
+    sender.packages = vec![
+        "build-essential".into(),
+        "ripgrep".into(),
+        "custom-unknown-app".into(),
+    ];
+    sender.hosts_entries = vec![
+        HostEntry {
+            ip: "10.0.0.5".into(),
+            hostname: "nas.local".into(),
+        },
+        HostEntry {
+            ip: "10.0.0.6".into(),
+            hostname: "dev.local".into(),
+        },
+    ];
+    sender.printers = vec![
+        CupsPrinter {
+            name: "Office".into(),
+            uri: "ipp://10.0.0.20/ipp/print".into(),
+            paper: "A4".into(),
+            is_default: true,
+        },
+        CupsPrinter {
+            name: "HomeLaser".into(),
+            uri: "socket://10.0.0.21:9100".into(),
+            paper: "A4".into(),
+            is_default: false,
+        },
+    ];
+
+    let mut receiver = SystemProfile::sample_for_test(DistroFamily::ArchPacman, DeKind::Gnome);
+    receiver.hostname = "new-framework".into();
+    receiver.username = "bob".into();
+    receiver.free_bytes = 250 * 1024 * 1024 * 1024;
+    receiver.has_flatpak = false;
+    receiver.has_libfuse2 = false;
+    receiver.has_snapd = false;
+    receiver.user_groups = vec!["bob".into(), "gamemode".into()];
+    receiver.home_entries = vec![HomeEntry {
+        rel_path: "Documents".into(),
+        size_bytes: 900,
+        is_dir: true,
+        is_hidden: false,
+        selected_by_default: true,
+    }];
+    receiver.flatpaks = vec![FlatpakApp {
+        id: "org.telegram.desktop".into(),
+        scope: FlatpakScope::User,
+        data_bytes: 50,
+    }];
+    receiver.appimages = vec![AppImageInfo {
+        name: "Obsidian".into(),
+        path: "Apps/obsidian.appimage".into(),
+        desktop_entry: None,
+        size_bytes: 100,
+    }];
+    receiver.packages = vec!["ripgrep".into()];
+    receiver.hosts_entries = vec![HostEntry {
+        ip: "10.0.0.5".into(),
+        hostname: "nas.local".into(),
+    }];
+    receiver.printers = vec![CupsPrinter {
+        name: "Office".into(),
+        uri: "ipp://10.0.0.20/ipp/print".into(),
+        paper: "A4".into(),
+        is_default: false,
+    }];
+
+    let plan = build_migration_plan("sess-cmp".into(), &sender, &receiver);
+    assert_eq!(plan.system_ops.add_groups, vec!["dialout"]);
+
+    let cmp = plan.comparison.expect("comparison populated");
+    assert_eq!(cmp.sender.hostname, "old-thinkpad");
+    assert_eq!(cmp.receiver.hostname, "new-framework");
+    assert_eq!(cmp.receiver.free_bytes, 250 * 1024 * 1024 * 1024);
+    assert!(!cmp.receiver.has_flatpak);
+    assert!(!cmp.receiver.has_libfuse2);
+    assert!(!cmp.receiver.has_snapd);
+
+    let docs = cmp
+        .item_statuses
+        .iter()
+        .find(|s| s.rel_path == "Documents")
+        .unwrap();
+    assert!(docs.exists_on_receiver);
+    assert_eq!(docs.receiver_size_bytes, 900);
+    let projects = cmp
+        .item_statuses
+        .iter()
+        .find(|s| s.rel_path == "Projects")
+        .unwrap();
+    assert!(!projects.exists_on_receiver);
+
+    assert_eq!(cmp.already_installed_flatpaks, vec!["org.telegram.desktop"]);
+    assert_eq!(cmp.missing_flatpaks, vec!["org.gimp.GIMP"]);
+    assert_eq!(
+        cmp.already_installed_appimages,
+        vec!["Applications/Obsidian.AppImage"]
+    );
+    assert_eq!(cmp.missing_appimages, vec!["Applications/Krita.AppImage"]);
+    assert_eq!(cmp.skipped_snaps_no_snapd, 2);
+    assert_eq!(cmp.already_installed_packages, vec!["ripgrep"]);
+    assert!(cmp
+        .mapped_packages
+        .iter()
+        .any(|m| m.source == "build-essential" && m.target == "base-devel"));
+    assert_eq!(cmp.unmapped_packages, vec!["custom-unknown-app"]);
+    assert_eq!(cmp.missing_groups, vec!["dialout"]);
+    assert_eq!(cmp.already_in_groups, vec!["gamemode"]);
+    assert_eq!(cmp.already_present_hosts.len(), 1);
+    assert_eq!(cmp.already_present_hosts[0].hostname, "nas.local");
+    assert_eq!(cmp.already_present_printers, vec!["Office"]);
+}

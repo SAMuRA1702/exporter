@@ -17,11 +17,12 @@ use crate::de_adapter::{collect_de_items, probe_local_de};
 use crate::discovery::detect_firewall_status;
 use crate::hardware::{advise_gpu_drivers, probe_local_gpus, probe_local_secure_boot};
 use crate::model::{
-    CupsPrinter, DeKind, DeTransferPlan, DistroFamily, HomeEntry, HostEntry, KeyringBackend,
-    MigrationPlan, SystemOpsPlan, SystemProfile, TransferItem,
+    CrossDistroPackageMapping, CupsPrinter, DeKind, DeTransferPlan, DistroFamily, HomeEntry,
+    HostEntry, ItemSyncStatus, KeyringBackend, MachineSummary, MigrationPlan, PeerComparison,
+    SystemOpsPlan, SystemProfile, TransferItem,
 };
 use crate::offline::is_valid_flatpak_id;
-use crate::os_adapter::{diff_packages, parse_os_release, probe_local_os};
+use crate::os_adapter::{diff_packages, filter_manual_packages, parse_os_release, probe_local_os};
 use crate::safety::{
     check_excluded, query_available_space, scan_home_directories, validate_target_path,
 };
@@ -76,6 +77,8 @@ pub fn build_migration_plan(
 
     let cups_printers = filter_network_cups_printers(&sender.printers, &receiver.printers);
 
+    let comparison = build_peer_comparison(sender, receiver);
+
     let system_ops = SystemOpsPlan {
         session_id: session_id.clone(),
         distro_family: receiver.distro_family,
@@ -84,7 +87,7 @@ pub fn build_migration_plan(
         install_snaps,
         hosts_entries,
         cups_printers,
-        add_groups: Vec::new(),
+        add_groups: comparison.missing_groups.clone(),
         enable_ntsync: false,
         set_vm_max_map_count: false,
         wifi_powersave_disable: false,
@@ -138,7 +141,269 @@ pub fn build_migration_plan(
         running_app_warnings: Vec::new(),
         total_selected_bytes,
         backup_estimate_bytes,
+        comparison: Some(comparison),
     }
+}
+
+const ALLOWED_MIGRATABLE_GROUPS: &[&str] = &["dialout", "gamemode"];
+
+/// Computes a structured side-by-side comparison of Sender vs Receiver inventories
+/// (what already exists on Receiver, what is missing, and cross-distro mappings).
+pub fn build_peer_comparison(sender: &SystemProfile, receiver: &SystemProfile) -> PeerComparison {
+    let receiver_entry_sizes: HashMap<&str, u64> = receiver
+        .home_entries
+        .iter()
+        .map(|entry| (entry.rel_path.as_str(), entry.size_bytes))
+        .collect();
+
+    let item_statuses: Vec<ItemSyncStatus> = sender
+        .home_entries
+        .iter()
+        .filter(|entry| !entry.rel_path.trim().is_empty())
+        .filter(|entry| check_excluded(Path::new(&entry.rel_path)).is_none())
+        .map(|entry| {
+            let receiver_size = receiver_entry_sizes.get(entry.rel_path.as_str()).copied();
+            ItemSyncStatus {
+                rel_path: entry.rel_path.clone(),
+                exists_on_receiver: receiver_size.is_some(),
+                receiver_size_bytes: receiver_size.unwrap_or(0),
+            }
+        })
+        .collect();
+
+    let receiver_flatpak_ids: HashSet<&str> =
+        receiver.flatpaks.iter().map(|a| a.id.as_str()).collect();
+    let mut already_installed_flatpaks = Vec::new();
+    let mut missing_flatpaks = Vec::new();
+    let mut seen_flatpaks = HashSet::new();
+    for app in &sender.flatpaks {
+        if !seen_flatpaks.insert(app.id.as_str()) {
+            continue;
+        }
+        if receiver_flatpak_ids.contains(app.id.as_str()) {
+            already_installed_flatpaks.push(app.id.clone());
+        } else {
+            missing_flatpaks.push(app.id.clone());
+        }
+    }
+
+    let receiver_appimage_keys: HashSet<String> = receiver
+        .appimages
+        .iter()
+        .map(|a| appimage_compare_key(&a.path, &a.name))
+        .collect();
+    let mut already_installed_appimages = Vec::new();
+    let mut missing_appimages = Vec::new();
+    let mut seen_appimages = HashSet::new();
+    for app in &sender.appimages {
+        if !seen_appimages.insert(app.path.as_str()) {
+            continue;
+        }
+        let key = appimage_compare_key(&app.path, &app.name);
+        if receiver_appimage_keys.contains(&key) {
+            already_installed_appimages.push(app.path.clone());
+        } else {
+            missing_appimages.push(app.path.clone());
+        }
+    }
+
+    let (already_installed_snaps, missing_snaps, skipped_snaps_no_snapd) = if receiver.has_snapd {
+        let receiver_snap_names: HashSet<&str> =
+            receiver.snaps.iter().map(|s| s.name.as_str()).collect();
+        let mut already = Vec::new();
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+        for snap in &sender.snaps {
+            if !seen.insert(snap.name.as_str()) {
+                continue;
+            }
+            if receiver_snap_names.contains(snap.name.as_str()) {
+                already.push(snap.name.clone());
+            } else {
+                missing.push(snap.name.clone());
+            }
+        }
+        (already, missing, 0)
+    } else {
+        (Vec::new(), Vec::new(), sender.snaps.len())
+    };
+
+    let pkg_diff = diff_packages(
+        sender.distro_family,
+        receiver.distro_family,
+        &sender.packages,
+        &sender.aur_packages,
+        &receiver.packages,
+    );
+    let filtered_sender_pkgs = filter_manual_packages(sender.distro_family, &sender.packages);
+    let (already_installed_packages, mapped_packages, unmapped_packages) = if sender.distro_family
+        == receiver.distro_family
+        && sender.distro_family != DistroFamily::Generic
+    {
+        let to_install: HashSet<&str> =
+            pkg_diff.install_native.iter().map(String::as_str).collect();
+        let already: Vec<String> = filtered_sender_pkgs
+            .into_iter()
+            .filter(|pkg| !to_install.contains(pkg.as_str()))
+            .collect();
+        (already, Vec::new(), Vec::new())
+    } else if sender.distro_family != DistroFamily::Generic
+        && receiver.distro_family != DistroFamily::Generic
+    {
+        let mapped_sources: HashSet<&str> = pkg_diff
+            .mapped_cross_distro
+            .iter()
+            .map(|m| m.source.as_str())
+            .collect();
+        let unmapped_set: HashSet<&str> = pkg_diff.unmapped.iter().map(String::as_str).collect();
+        let already: Vec<String> = filtered_sender_pkgs
+            .into_iter()
+            .filter(|pkg| {
+                !mapped_sources.contains(pkg.as_str()) && !unmapped_set.contains(pkg.as_str())
+            })
+            .collect();
+        let mapped: Vec<CrossDistroPackageMapping> = pkg_diff
+            .mapped_cross_distro
+            .into_iter()
+            .map(|m| CrossDistroPackageMapping {
+                source: m.source,
+                target: m.target,
+            })
+            .collect();
+        (already, mapped, pkg_diff.unmapped)
+    } else {
+        (Vec::new(), Vec::new(), pkg_diff.unmapped)
+    };
+
+    let sender_groups: HashSet<&str> = sender.user_groups.iter().map(String::as_str).collect();
+    let receiver_groups: HashSet<&str> = receiver.user_groups.iter().map(String::as_str).collect();
+    let mut missing_groups = Vec::new();
+    let mut already_in_groups = Vec::new();
+    for &group in ALLOWED_MIGRATABLE_GROUPS {
+        if sender_groups.contains(group) {
+            if receiver_groups.contains(group) {
+                already_in_groups.push(group.to_string());
+            } else {
+                missing_groups.push(group.to_string());
+            }
+        }
+    }
+
+    let already_present_hosts = find_already_present_hosts(
+        &sender.hosts_entries,
+        &receiver.hosts_entries,
+        &sender.hostname,
+    );
+    let already_present_printers =
+        find_already_present_printers(&sender.printers, &receiver.printers);
+
+    PeerComparison {
+        sender: MachineSummary::from_profile(sender),
+        receiver: MachineSummary::from_profile(receiver),
+        item_statuses,
+        already_installed_flatpaks,
+        missing_flatpaks,
+        already_installed_appimages,
+        missing_appimages,
+        already_installed_snaps,
+        missing_snaps,
+        skipped_snaps_no_snapd,
+        already_installed_packages,
+        mapped_packages,
+        unmapped_packages,
+        missing_groups,
+        already_in_groups,
+        already_present_hosts,
+        already_present_printers,
+    }
+}
+
+fn appimage_compare_key(path: &str, name: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
+        .to_ascii_lowercase()
+}
+
+fn find_already_present_hosts(
+    sender_hosts: &[HostEntry],
+    receiver_hosts: &[HostEntry],
+    sender_hostname: &str,
+) -> Vec<HostEntry> {
+    let old_host_lower = sender_hostname.trim().to_ascii_lowercase();
+    let old_short_lower = old_host_lower.split('.').next().unwrap_or("").to_string();
+    let receiver_set: HashSet<(String, String)> = receiver_hosts
+        .iter()
+        .map(|h| {
+            (
+                h.ip.trim().to_string(),
+                h.hostname.trim().to_ascii_lowercase(),
+            )
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut present = Vec::new();
+    for entry in sender_hosts {
+        let ip = entry.ip.trim();
+        let hostname = entry.hostname.trim();
+        if ip.is_empty() || hostname.is_empty() {
+            continue;
+        }
+        let host_lower = hostname.to_ascii_lowercase();
+        let entry_short_lower = host_lower.split('.').next().unwrap_or("");
+        if is_loopback_default_hostname(&host_lower) {
+            continue;
+        }
+        if ip == "127.0.1.1"
+            && !old_short_lower.is_empty()
+            && (host_lower == old_host_lower || entry_short_lower == old_short_lower)
+        {
+            continue;
+        }
+        let key = (ip.to_string(), host_lower);
+        if receiver_set.contains(&key) && seen.insert(key) {
+            present.push(HostEntry {
+                ip: ip.to_string(),
+                hostname: hostname.to_string(),
+            });
+        }
+    }
+    present
+}
+
+fn find_already_present_printers(
+    sender_printers: &[CupsPrinter],
+    receiver_printers: &[CupsPrinter],
+) -> Vec<String> {
+    let receiver_names: HashSet<String> = receiver_printers
+        .iter()
+        .map(|p| p.name.trim().to_ascii_lowercase())
+        .collect();
+    let receiver_uris: HashSet<String> = receiver_printers
+        .iter()
+        .map(|p| p.uri.trim().to_ascii_lowercase())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut present = Vec::new();
+    for printer in sender_printers {
+        let uri_lower = printer.uri.trim().to_ascii_lowercase();
+        let is_network = uri_lower.starts_with("socket://")
+            || uri_lower.starts_with("ipp://")
+            || uri_lower.starts_with("ipps://")
+            || uri_lower.starts_with("lpd://");
+        if !is_network {
+            continue;
+        }
+        let name_lower = printer.name.trim().to_ascii_lowercase();
+        if (receiver_names.contains(&name_lower) || receiver_uris.contains(&uri_lower))
+            && seen.insert(name_lower)
+        {
+            present.push(printer.name.clone());
+        }
+    }
+    present
 }
 
 fn classify_item_category(rel_path: &str, is_hidden: bool) -> String {
@@ -748,6 +1013,8 @@ pub fn probe_local_system_profile() -> SystemProfile {
     let mut home_entries = scan_home_directories(&home_path).unwrap_or_default();
     merge_de_items_into_home_entries(&mut home_entries, de, &home_path);
     let has_libfuse2 = check_libfuse2_available();
+    let has_flatpak = probe_command_exists("flatpak");
+    let user_groups = probe_local_user_groups();
 
     SystemProfile {
         hostname,
@@ -772,7 +1039,37 @@ pub fn probe_local_system_profile() -> SystemProfile {
         home_entries,
         has_libfuse2,
         has_snapd,
+        has_flatpak,
+        user_groups,
     }
+}
+
+fn probe_command_exists(cmd: &str) -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&path_var).any(|dir| dir.join(cmd).is_file())
+}
+
+fn probe_local_user_groups() -> Vec<String> {
+    let Ok(out) = Command::new("id")
+        .arg("-Gn")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut groups: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    groups.sort();
+    groups.dedup();
+    groups
 }
 
 fn probe_local_hostname() -> String {

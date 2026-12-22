@@ -9,7 +9,9 @@ use linmove_core::crypto::{
     MAX_PIN_ATTEMPTS,
 };
 use linmove_core::de_adapter::snapshot_and_apply_gnome_dconf;
-use linmove_core::diff::{build_migration_plan, expand_transfer_items, probe_local_system_profile};
+use linmove_core::diff::{
+    build_migration_plan, build_peer_comparison, expand_transfer_items, probe_local_system_profile,
+};
 use linmove_core::discovery::{
     detect_firewall_status, DiscoveredPeer, DiscoverySource, LanDiscovery,
 };
@@ -45,10 +47,10 @@ use crate::state::{
     apply_kde_de_staging, apply_system_layer_with_mode, box_paired_stream,
     close_running_apps_in_proc, connect_peer_tcp, derive_session_id, detect_polkit_agent_active,
     execute_gui_rollback_with_check, execute_resume_online_with, export_gnome_dconf_dump,
-    has_system_ops_payload, is_appimage_runtime, negotiate_session_id, now_unix_secs,
-    read_control_frame, record_installed_flatpaks_in_journal, record_system_journal_path,
-    refresh_running_app_warnings, resolve_home_dir, run_flatpak_installs,
-    send_keyring_after_export, validate_execute_system_layer_context,
+    filter_missing_flatpaks, has_system_ops_payload, is_appimage_runtime, negotiate_session_id,
+    now_unix_secs, read_control_frame, record_installed_flatpaks_in_journal,
+    record_system_journal_path, refresh_running_app_warnings, resolve_home_dir,
+    run_flatpak_installs, send_keyring_after_export, validate_execute_system_layer_context,
     validate_submitted_plan_for_receiver, write_control_frame, ActiveDiscovery, AppState,
     CloseAppsResult, ControlMessage, InitialStateResponse, PairingStatusEvent, ResumeOnlineResult,
     RollbackSessionResponse, SystemLayerResult, TransferDoneEvent, TransferLogEvent,
@@ -239,6 +241,7 @@ pub async fn start_pairing(
                 expires_in_secs: None,
                 peer_hostname: Some(resolved_addr.ip().to_string()),
                 message: Some("Enter the 6-digit PIN displayed on the Receiver.".to_string()),
+                comparison: None,
             };
             let _ = app.emit(EVENT_PAIRING_STATUS, &event);
             Ok(event)
@@ -295,6 +298,7 @@ pub async fn start_pairing(
                 expires_in_secs: Some(DEFAULT_PIN_TTL.as_secs()),
                 peer_hostname: None,
                 message: Some("Share this 6-digit PIN with the Sender.".to_string()),
+                comparison: None,
             };
             let _ = app.emit(EVENT_PAIRING_STATUS, &event);
             Ok(event)
@@ -354,6 +358,7 @@ pub async fn submit_pin(
                 expires_in_secs: None,
                 peer_hostname: None,
                 message: Some(msg.clone()),
+                comparison: None,
             };
             let _ = app.emit(EVENT_PAIRING_STATUS, &event);
             return Err(msg);
@@ -369,6 +374,7 @@ pub async fn submit_pin(
                 expires_in_secs: None,
                 peer_hostname: None,
                 message: Some(msg.clone()),
+                comparison: None,
             };
             let _ = app.emit(EVENT_PAIRING_STATUS, &event);
             return Err(msg);
@@ -384,6 +390,7 @@ pub async fn submit_pin(
                 expires_in_secs: None,
                 peer_hostname: None,
                 message: Some(msg.clone()),
+                comparison: None,
             };
             let _ = app.emit(EVENT_PAIRING_STATUS, &event);
             return Err(msg);
@@ -452,6 +459,7 @@ pub async fn submit_pin(
         expires_in_secs: None,
         peer_hostname: Some(peer_hostname),
         message: Some("Secure TLS 1.3 pairing established.".to_string()),
+        comparison: plan.comparison.clone(),
     };
     let _ = app.emit(EVENT_PAIRING_STATUS, &paired_event);
     let _ = app.emit(EVENT_PLAN_READY, &plan);
@@ -1055,8 +1063,23 @@ pub async fn confirm_and_start_transfer(
                     );
                 }
 
-                // Execute online Flatpak installs when reachable, or queue deferred online plan when offline.
-                let needs_online = !resolved_plan.flatpaks.is_empty()
+                // Execute online Flatpak installs (skipping apps already present on Receiver)
+                // when reachable, or queue deferred online plan when offline.
+                let flatpaks_to_install =
+                    filter_missing_flatpaks(&resolved_plan.flatpaks, &local_profile.flatpaks);
+                let already_present_flatpaks = resolved_plan
+                    .flatpaks
+                    .len()
+                    .saturating_sub(flatpaks_to_install.len());
+                if already_present_flatpaks > 0 {
+                    let _ = app_clone.emit(
+                        EVENT_TRANSFER_LOG,
+                        TransferLogEvent::info(format!(
+                            "Skipped installing {already_present_flatpaks} Flatpak app(s) already present on Receiver (user data migrated)."
+                        )),
+                    );
+                }
+                let needs_online = !flatpaks_to_install.is_empty()
                     || has_system_ops_payload(&resolved_plan.system_ops);
                 let mut queued_online = false;
                 if needs_online {
@@ -1069,14 +1092,13 @@ pub async fn confirm_and_start_transfer(
                     .await
                     .unwrap_or(false);
                     if reachable {
-                        if !resolved_plan.flatpaks.is_empty() {
-                            let flatpaks_to_install = resolved_plan.flatpaks.clone();
-                            let install_res = tokio::task::spawn_blocking(move || {
-                                run_flatpak_installs(&flatpaks_to_install)
-                            })
-                            .await
-                            .map_err(|err| format!("Flatpak install task failed: {err}"))
-                            .and_then(|inner| inner);
+                        if !flatpaks_to_install.is_empty() {
+                            let batch = flatpaks_to_install.clone();
+                            let install_res =
+                                tokio::task::spawn_blocking(move || run_flatpak_installs(&batch))
+                                    .await
+                                    .map_err(|err| format!("Flatpak install task failed: {err}"))
+                                    .and_then(|inner| inner);
 
                             match install_res {
                                 Ok(installed) => {
@@ -1112,7 +1134,7 @@ pub async fn confirm_and_start_transfer(
                                     let pending = PendingOnlinePlan {
                                         session_id: session_id.clone(),
                                         created_at_secs: now_unix_secs(),
-                                        flatpaks: resolved_plan.flatpaks.clone(),
+                                        flatpaks: flatpaks_to_install.clone(),
                                         system_ops: resolved_plan.system_ops.clone(),
                                     };
                                     if save_pending_online(&state_clone.state_dir, &pending).is_ok()
@@ -1126,7 +1148,7 @@ pub async fn confirm_and_start_transfer(
                         let pending = PendingOnlinePlan {
                             session_id: session_id.clone(),
                             created_at_secs: now_unix_secs(),
-                            flatpaks: resolved_plan.flatpaks.clone(),
+                            flatpaks: flatpaks_to_install,
                             system_ops: resolved_plan.system_ops.clone(),
                         };
                         if let Ok(_path) = save_pending_online(&state_clone.state_dir, &pending) {
@@ -1408,6 +1430,7 @@ async fn reset_receiver_to_awaiting_peer(
         expires_in_secs: Some(DEFAULT_PIN_TTL.as_secs()),
         peer_hostname: None,
         message: Some(reason.to_string()),
+        comparison: None,
     };
     let _ = app.emit(EVENT_PAIRING_STATUS, &event);
 }
@@ -1515,6 +1538,7 @@ async fn run_receiver_pairing_loop(
                 }
 
                 let peer_hostname = sender_profile.hostname.clone();
+                let peer_comparison = build_peer_comparison(&sender_profile, &local_profile);
                 let paired_event = PairingStatusEvent {
                     status: "paired".to_string(),
                     role: Role::Receiver,
@@ -1524,6 +1548,7 @@ async fn run_receiver_pairing_loop(
                     expires_in_secs: None,
                     peer_hostname: Some(peer_hostname),
                     message: Some("Paired with Sender. Waiting for migration plan...".to_string()),
+                    comparison: Some(peer_comparison.clone()),
                 };
                 let _ = app.emit(EVENT_PAIRING_STATUS, &paired_event);
 
@@ -1536,7 +1561,13 @@ async fn run_receiver_pairing_loop(
                 };
 
                 match plan_msg {
-                    Ok(Ok(ControlMessage::SubmitPlan { plan, dconf_dump })) => {
+                    Ok(Ok(ControlMessage::SubmitPlan {
+                        mut plan,
+                        dconf_dump,
+                    })) => {
+                        if plan.comparison.is_none() {
+                            plan.comparison = Some(peer_comparison);
+                        }
                         if let Err(reason) = validate_submitted_plan_for_receiver(
                             &plan,
                             &session_id,
@@ -1631,6 +1662,7 @@ async fn run_receiver_pairing_loop(
                     expires_in_secs: Some(DEFAULT_PIN_TTL.as_secs()),
                     peer_hostname: None,
                     message: Some(msg),
+                    comparison: None,
                 };
                 let _ = app.emit(EVENT_PAIRING_STATUS, &event);
             }
@@ -1648,6 +1680,7 @@ async fn run_receiver_pairing_loop(
                     expires_in_secs: Some(DEFAULT_PIN_TTL.as_secs()),
                     peer_hostname: None,
                     message: Some("PIN expired and was rotated.".to_string()),
+                    comparison: None,
                 };
                 let _ = app.emit(EVENT_PAIRING_STATUS, &event);
             }
@@ -1661,6 +1694,7 @@ async fn run_receiver_pairing_loop(
                     expires_in_secs: None,
                     peer_hostname: None,
                     message: Some("Too many concurrent pairing attempts.".to_string()),
+                    comparison: None,
                 };
                 let _ = app.emit(EVENT_PAIRING_STATUS, &event);
             }

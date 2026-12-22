@@ -1061,4 +1061,200 @@ describe("Final Fix Wave UI Regressions", () => {
       await screen.findByText("Выберите роль этого ноутбука"),
     ).toBeInTheDocument();
   });
+
+  test("renders PeerComparisonPanel, per-item receiver status badges, and Select All / Clear All across all categories", async () => {
+    const user = userEvent.setup();
+    const basePlan = makeRichPlan();
+    const comparison = {
+      sender: {
+        hostname: "old-thinkpad",
+        username: "alex",
+        distro_id: "ubuntu",
+        version_codename: "noble",
+        distro_family: "debian_apt" as const,
+        de: { kde_plasma: { major: 6 } },
+        free_bytes: 80 * GIB,
+        keyring_backend: "k_wallet" as const,
+        has_flatpak: true,
+        has_snapd: true,
+        has_libfuse2: true,
+        gpus: [],
+        secure_boot: false,
+      },
+      receiver: {
+        hostname: "new-fedora",
+        username: "newalex",
+        distro_id: "fedora",
+        version_codename: null,
+        distro_family: "fedora_dnf" as const,
+        de: "gnome" as const,
+        free_bytes: 200 * GIB,
+        keyring_backend: "gnome_keyring" as const,
+        has_flatpak: false,
+        has_snapd: false,
+        has_libfuse2: false,
+        gpus: [
+          {
+            vendor: "nvidia" as const,
+            model: "RTX 4060",
+            active_driver: "nouveau",
+          },
+        ],
+        secure_boot: true,
+      },
+      item_statuses: [
+        { rel_path: "Projects", exists_on_receiver: false, receiver_size_bytes: 0 },
+        { rel_path: "Documents", exists_on_receiver: true, receiver_size_bytes: 2 * GIB },
+        { rel_path: ".ssh", exists_on_receiver: false, receiver_size_bytes: 0 },
+      ],
+      already_installed_flatpaks: ["org.mozilla.firefox"],
+      missing_flatpaks: ["org.gimp.GIMP"],
+      already_installed_appimages: [],
+      missing_appimages: ["Applications/Obsidian.AppImage"],
+      already_installed_snaps: [],
+      missing_snaps: [],
+      skipped_snaps_no_snapd: 2,
+      already_installed_packages: ["git"],
+      mapped_packages: [{ source: "build-essential", target: "ripgrep" }],
+      unmapped_packages: ["custom-ppa-tool"],
+      missing_groups: ["dialout"],
+      already_in_groups: ["gamemode"],
+      already_present_hosts: [{ ip: "10.0.0.1", hostname: "router.local" }],
+      already_present_printers: ["ExistingPrinter"],
+    };
+
+    const planWithCmp: MigrationPlan = {
+      ...basePlan,
+      snaps: [],
+      system_ops: {
+        ...basePlan.system_ops,
+        add_groups: ["dialout"],
+      },
+      comparison,
+    };
+
+    const harness = createMockApi(makeInitialState(), {
+      getMigrationPlan: vi.fn(async () => planWithCmp),
+    });
+
+    render(<App api={harness.api} />);
+    await navigateSenderToPlan(user, harness);
+
+    const cmpPanel = await screen.findByTestId("peer-comparison-panel");
+    expect(cmpPanel).toHaveTextContent("old-thinkpad");
+    expect(cmpPanel).toHaveTextContent("new-fedora");
+    expect(cmpPanel).toHaveTextContent("Кросс-дистрибутивный перевод пакетов");
+    expect(cmpPanel).toHaveTextContent("Flatpak: Нет");
+    expect(cmpPanel).toHaveTextContent("libfuse2: Нет");
+
+    expect(screen.getByText(/Уже установлен \(только данные\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Установим \+ данные/i)).toBeInTheDocument();
+    expect(screen.getByText(/из build-essential/i)).toBeInTheDocument();
+    expect(screen.getByText(/Уже установлено на новом \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText("custom-ppa-tool")).toBeInTheDocument();
+    expect(screen.getByText(/Уже в группах на новом: gamemode/i)).toBeInTheDocument();
+    expect(screen.getByText(/пропущено snap-приложений: 2/i)).toBeInTheDocument();
+
+    // Verify Select All / Clear All controls exist across all checkbox sections (>= 7 sections here)
+    const clearButtons = screen.getAllByRole("button", { name: "Снять все" });
+    const selectButtons = screen.getAllByRole("button", { name: "Выбрать все" });
+    expect(clearButtons.length).toBeGreaterThanOrEqual(7);
+    expect(selectButtons.length).toBeGreaterThanOrEqual(7);
+
+    // Toggle Clear All + Select All on System Packages (ripgrep, btop)
+    const ripgrepCheckbox = screen.getByRole("checkbox", { name: /ripgrep/i });
+    expect(ripgrepCheckbox).toBeChecked();
+    for (const btn of clearButtons) {
+      if (!btn.hasAttribute("disabled")) {
+        await user.click(btn);
+      }
+    }
+    expect(ripgrepCheckbox).not.toBeChecked();
+    for (const btn of selectButtons) {
+      if (!btn.hasAttribute("disabled")) {
+        await user.click(btn);
+      }
+    }
+    expect(ripgrepCheckbox).toBeChecked();
+  });
+
+  test("Receiver waiting screen displays PeerComparisonPanel immediately after pairing", async () => {
+    const user = userEvent.setup();
+    const harness = createMockApi(makeInitialState());
+
+    render(<App api={harness.api} />);
+    await user.click(
+      await screen.findByRole("button", { name: /Принять данные/i }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: /Показать код сопряжения/i }),
+    );
+
+    act(() => {
+      harness.emitPairingStatus({
+        status: "paired",
+        role: "receiver",
+        session_id: "sess-wait-cmp",
+        pin: null,
+        remaining_attempts: null,
+        expires_in_secs: null,
+        peer_hostname: "old-thinkpad",
+        message: "Paired with Sender.",
+        comparison: {
+          sender: {
+            hostname: "old-thinkpad",
+            username: "alex",
+            distro_id: "ubuntu",
+            version_codename: "noble",
+            distro_family: "debian_apt",
+            de: { kde_plasma: { major: 6 } },
+            free_bytes: 50 * GIB,
+            keyring_backend: "k_wallet",
+            has_flatpak: true,
+            has_snapd: false,
+            has_libfuse2: true,
+            gpus: [],
+            secure_boot: false,
+          },
+          receiver: {
+            hostname: "new-laptop",
+            username: "newalex",
+            distro_id: "fedora",
+            version_codename: null,
+            distro_family: "fedora_dnf",
+            de: { kde_plasma: { major: 6 } },
+            free_bytes: 200 * GIB,
+            keyring_backend: "k_wallet",
+            has_flatpak: true,
+            has_snapd: false,
+            has_libfuse2: true,
+            gpus: [],
+            secure_boot: false,
+          },
+          item_statuses: [],
+          already_installed_flatpaks: [],
+          missing_flatpaks: [],
+          already_installed_appimages: [],
+          missing_appimages: [],
+          already_installed_snaps: [],
+          missing_snaps: [],
+          skipped_snaps_no_snapd: 0,
+          already_installed_packages: [],
+          mapped_packages: [],
+          unmapped_packages: [],
+          missing_groups: [],
+          already_in_groups: [],
+          already_present_hosts: [],
+          already_present_printers: [],
+        },
+      });
+    });
+
+    expect(
+      await screen.findByText(/Ожидание формирования плана на старом ноутбуке/i),
+    ).toBeInTheDocument();
+    const cmpPanel = screen.getByTestId("peer-comparison-panel");
+    expect(cmpPanel).toHaveTextContent("old-thinkpad");
+    expect(cmpPanel).toHaveTextContent("new-laptop");
+  });
 });

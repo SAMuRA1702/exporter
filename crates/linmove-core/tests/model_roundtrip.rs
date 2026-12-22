@@ -148,6 +148,7 @@ fn all_shared_models_roundtrip_and_match_wire_contract() {
         }],
         total_selected_bytes: 2048,
         backup_estimate_bytes: 512,
+        comparison: None,
     };
     let plan_json = serde_json::to_string(&full_plan).unwrap();
     let decoded_plan: MigrationPlan = serde_json::from_str(&plan_json).unwrap();

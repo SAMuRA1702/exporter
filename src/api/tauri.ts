@@ -106,6 +106,8 @@ export interface SystemProfile {
   home_entries: HomeEntry[];
   has_libfuse2: boolean;
   has_snapd: boolean;
+  has_flatpak?: boolean;
+  user_groups?: string[];
 }
 
 export interface TransferItem {
@@ -139,6 +141,53 @@ export interface SystemOpsPlan {
   install_gpu_driver: string | null;
 }
 
+export interface MachineSummary {
+  hostname: string;
+  username: string;
+  distro_id: string;
+  version_codename: string | null;
+  distro_family: DistroFamily;
+  de: DeKind;
+  free_bytes: number;
+  keyring_backend: KeyringBackend;
+  has_flatpak: boolean;
+  has_snapd: boolean;
+  has_libfuse2: boolean;
+  gpus: GpuInfo[];
+  secure_boot: boolean;
+}
+
+export interface ItemSyncStatus {
+  rel_path: string;
+  exists_on_receiver: boolean;
+  receiver_size_bytes: number;
+}
+
+export interface CrossDistroPackageMapping {
+  source: string;
+  target: string;
+}
+
+export interface PeerComparison {
+  sender: MachineSummary;
+  receiver: MachineSummary;
+  item_statuses: ItemSyncStatus[];
+  already_installed_flatpaks: string[];
+  missing_flatpaks: string[];
+  already_installed_appimages: string[];
+  missing_appimages: string[];
+  already_installed_snaps: string[];
+  missing_snaps: string[];
+  skipped_snaps_no_snapd: number;
+  already_installed_packages: string[];
+  mapped_packages: CrossDistroPackageMapping[];
+  unmapped_packages: string[];
+  missing_groups: string[];
+  already_in_groups: string[];
+  already_present_hosts: HostEntry[];
+  already_present_printers: string[];
+}
+
 export interface MigrationPlan {
   session_id: string;
   sender_username: string;
@@ -156,6 +205,7 @@ export interface MigrationPlan {
   running_app_warnings: RunningAppWarning[];
   total_selected_bytes: number;
   backup_estimate_bytes: number;
+  comparison?: PeerComparison | null;
 }
 
 export interface BackupRecord {
@@ -223,6 +273,7 @@ export interface PairingStatusEvent {
   expires_in_secs: number | null;
   peer_hostname: string | null;
   message: string | null;
+  comparison?: PeerComparison | null;
 }
 
 export interface TransferProgress {
