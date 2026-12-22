@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify Release Candidate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxml2-utils
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run full verification suite
+        run: ./scripts/verify-all.sh
+
+  publish:
+    name: Build & Publish Linux Bundles (.deb, .rpm, AppImage)
+    needs: verify
+    runs-on: ubuntu-24.04
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            file \
+            rpm \
+            xdg-utils
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build .deb, .rpm, and AppImage bundles
+        run: npm run tauri build -- --bundles deb,rpm,appimage
+
+      - name: Verify packages & generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp target/release/bundle/deb/*.deb release-assets/
+          cp target/release/bundle/rpm/*.rpm release-assets/
+          cp target/release/bundle/appimage/*.AppImage release-assets/
+
+          deb_file="$(find release-assets -maxdepth 1 -name '*.deb' | head -n 1)"
+          rpm_file="$(find release-assets -maxdepth 1 -name '*.rpm' | head -n 1)"
+
+          dpkg-deb -c "$deb_file" | grep -qE '^-rwxr-xr-x .* (\./)?usr/libexec/linmove-helper$'
+          rpm -qlp "$rpm_file" | grep -qx '/usr/libexec/linmove-helper'
+
+          (
+            cd release-assets
+            sha256sum *.deb *.rpm *.AppImage > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linmove-release-linux-x86_64
+          retention-days: 30
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
